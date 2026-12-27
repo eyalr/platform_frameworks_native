@@ -71,7 +71,7 @@ struct RequestedLayerState : layer_state_t {
             Changes::BufferUsageFlags | Changes::PostProcess;
     static Rect reduce(const Rect& win, const Region& exclude);
     RequestedLayerState(const LayerCreationArgs&);
-    void merge(const ResolvedComposerState&);
+    void merge(const ResolvedComposerState&, bool enableBlurBufferReuse = false);
     void clearChanges();
 
     // Currently we only care about the primary display
@@ -129,6 +129,8 @@ struct RequestedLayerState : layer_state_t {
     std::shared_ptr<renderengine::ExternalTexture> externalTexture;
     // Whether the buffer update in this commit supplied its own surface damage.
     bool hasExplicitBufferDamage = false;
+    // SF-private identity of the currently held immutable buffer submission. Zero is ineligible.
+    uint64_t blurContentId = 0;
     gui::GameMode gameMode;
     scheduler::LayerInfo::FrameRate requestedFrameRate;
     uint32_t parentId = UNASSIGNED_LAYER_ID;

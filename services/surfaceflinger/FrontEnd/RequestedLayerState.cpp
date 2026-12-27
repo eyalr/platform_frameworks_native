@@ -17,6 +17,8 @@
 
 #define ATRACE_TAG ATRACE_TAG_GRAPHICS
 
+#include <android/hardware_buffer.h>
+#include <atomic>
 #include <common/trace.h>
 #include <log/log.h>
 #include <private/android_filesystem_config.h>
@@ -154,7 +156,8 @@ RequestedLayerState::RequestedLayerState(const LayerCreationArgs& args)
     }
 }
 
-void RequestedLayerState::merge(const ResolvedComposerState& resolvedComposerState) {
+void RequestedLayerState::merge(const ResolvedComposerState& resolvedComposerState,
+                                bool enableBlurBufferReuse) {
     bool transformWasValid = transformIsValid;
     const uint32_t oldFlags = flags;
     const half oldAlpha = color.a;
@@ -284,6 +287,34 @@ void RequestedLayerState::merge(const ResolvedComposerState& resolvedComposerSta
             changes |= RequestedLayerState::Changes::Geometry |
                     RequestedLayerState::Changes::VisibleRegion |
                     RequestedLayerState::Changes::Visibility | RequestedLayerState::Changes::Input;
+        }
+    }
+    if (enableBlurBufferReuse) {
+        const bool sourceChanged =
+                (clientState.what & (layer_state_t::eProducerDisconnect |
+                                     layer_state_t::eSidebandStreamChanged |
+                                     layer_state_t::eRenderCommandBufferChanged |
+                                     layer_state_t::eRenderCommandBufferFrameIdChanged |
+                                     layer_state_t::eRenderResourceTokenChanged)) ||
+                ((clientState.what & layer_state_t::eAutoRefreshChanged) && autoRefresh);
+        if (sourceChanged) {
+            if (blurContentId != 0) {
+                blurContentId = 0;
+                // A disconnect by itself may otherwise leave a cached snapshot untouched.
+                changes |= RequestedLayerState::Changes::Content;
+            }
+        } else if (clientState.what & layer_state_t::eBufferChanged) {
+            // The raw submission is the boundary even when buffer IDs, frame numbers or damage
+            // match. Queue ownership only protects the contents of one submitted frame.
+            blurContentId = 0;
+            if (externalTexture && bufferData &&
+                bufferData->flags.test(BufferData::BufferDataChange::blurImmutableBuffer) &&
+                !(externalTexture->getUsage() & AHARDWAREBUFFER_USAGE_FRONT_BUFFER) &&
+                !autoRefresh && !sidebandStream && !renderCommandBufferProducer &&
+                !renderCommandBufferConsumer && !renderCommandBufferFrameId && !renderResourceToken) {
+                static std::atomic<uint64_t> nextContentId{1};
+                blurContentId = nextContentId.fetch_add(1, std::memory_order_relaxed);
+            }
         }
     }
     if (what & (layer_state_t::eAlphaChanged)) {

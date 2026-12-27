@@ -222,6 +222,7 @@ std::optional<compositionengine::LayerFE::LayerSettings> LayerFE::prepareClientC
 void LayerFE::prepareClearClientComposition(LayerFE::LayerSettings& layerSettings,
                                             bool blackout) const {
     layerSettings.source.buffer.buffer = nullptr;
+    layerSettings.source.buffer.blurContentId = 0;
     layerSettings.renderCommandBufferConsumer = nullptr;
     layerSettings.ooprCache = nullptr;
     layerSettings.renderCommandBufferFrameId = 0;
@@ -266,6 +267,7 @@ void LayerFE::prepareBufferStateClientComposition(
     }
 
     layerSettings.source.buffer.buffer = mSnapshot->externalTexture;
+    layerSettings.source.buffer.blurContentId = mSnapshot->blurContentId;
     layerSettings.source.buffer.isOpaque = mSnapshot->contentOpaque.get();
     layerSettings.source.buffer.fence = mSnapshot->acquireFence;
     layerSettings.source.buffer.usePremultipliedAlpha = mSnapshot->premultipliedAlpha;

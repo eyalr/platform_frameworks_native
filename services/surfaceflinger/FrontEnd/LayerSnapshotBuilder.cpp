@@ -796,6 +796,8 @@ void LayerSnapshotBuilder::updateSnapshots(const Args& args) {
         auto mergedSnapshot =
                 args.mergeableHierarchyManager->findLayerSnapshotCopy(UNASSIGNED_LAYER_ID);
         if (mergedSnapshot) {
+            // The merged output has a separate producer from the underlying layer buffers.
+            mergedSnapshot->blurContentId = 0;
             updateVisibility(*mergedSnapshot, mergedSnapshot->getIsVisible());
             mMergedSnapshots.emplace_back(std::move(mergedSnapshot));
         }
@@ -1023,6 +1025,8 @@ void LayerSnapshotBuilder::populateMergedSnapshots(
     if (traverseThisLayer) {
         auto mergedSnapshot = args.mergeableHierarchyManager->findLayerSnapshotCopy(layer->id);
         if (mergedSnapshot) {
+            // The merged output has a separate producer from the underlying layer buffers.
+            mergedSnapshot->blurContentId = 0;
             updateSnapshot(*mergedSnapshot, args, *layer, parentSnapshot, traversalPath, true);
             updateVisibility(*mergedSnapshot, mergedSnapshot->getIsVisible());
             mMergedSnapshots.emplace_back(std::move(mergedSnapshot));

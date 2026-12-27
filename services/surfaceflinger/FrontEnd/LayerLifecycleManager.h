@@ -54,7 +54,8 @@ public:
     // generation we may encounter layers which are known because we don't have an explicit
     // lifecycle. Ignore these errors while we have to interop with legacy.
     void applyTransactions(const std::vector<QueuedTransactionState>&,
-                           bool ignoreUnknownLayers = false);
+                           bool ignoreUnknownLayers = false,
+                           bool enableBlurBufferReuse = false);
 
     // Ignore unknown handles when iteroping with legacy front end. In the old world, we
     // would create child layers which are not necessary with the new front end. This means

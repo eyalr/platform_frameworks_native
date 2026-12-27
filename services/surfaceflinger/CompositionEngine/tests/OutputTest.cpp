@@ -4004,6 +4004,42 @@ TEST_F(OutputComposeSurfacesTest, skipDuplicateClientCompositionRequests) {
     EXPECT_TRUE(mOutput.mState.reusedClientComposition);
 }
 
+TEST_F(OutputComposeSurfacesTest, invalidatesClientCompositionWhenBlurContentIdChanges) {
+    mOutput.cacheClientCompositionRequests(3);
+    LayerFE::LayerSettings layer;
+    layer.bufferId = 42;
+    layer.frameNumber = 7;
+    layer.geometry.boundaries = FloatRect{1, 2, 3, 4};
+    layer.source.buffer.buffer = std::make_shared<renderengine::mock::FakeExternalTexture>(
+            4u, 4u, 42ull, HAL_PIXEL_FORMAT_RGBA_8888, 0u);
+
+    EXPECT_CALL(mOutput, getSkipColorTransform()).WillRepeatedly(Return(false));
+    EXPECT_CALL(*mDisplayColorProfile, hasWideColorGamut()).WillRepeatedly(Return(true));
+    EXPECT_CALL(mRenderEngine, supportsProtectedContent()).WillRepeatedly(Return(false));
+    EXPECT_CALL(mRenderEngine, isProtected()).WillRepeatedly(Return(false));
+    EXPECT_CALL(mOutput, generateClientCompositionRequests(_, kDefaultOutputDataspace, _))
+            .WillRepeatedly(testing::InvokeWithoutArgs(
+                    [&] { return std::vector<LayerFE::LayerSettings>{layer}; }));
+    EXPECT_CALL(mOutput, appendRegionFlashRequests(RegionEq(kDebugRegion), _))
+            .WillRepeatedly(Return());
+    EXPECT_CALL(*mRenderSurface, dequeueBuffer(_)).WillRepeatedly(Return(mOutputBuffer));
+    EXPECT_CALL(mRenderEngine, drawLayers(_, _, _, _, _))
+            .Times(3)
+            .WillRepeatedly(testing::InvokeWithoutArgs(
+                    [] { return ftl::yield<FenceResult>(Fence::NO_FENCE); }));
+    EXPECT_CALL(mOutput, setExpensiveRenderingExpected(false)).Times(2);
+
+    const std::pair<uint64_t, bool> requests[] = {
+            {1, false}, {2, false}, {2, true}, {0, false}, {0, true}};
+    for (const auto& [contentId, expectCacheHit] : requests) {
+        SCOPED_TRACE(contentId);
+        layer.source.buffer.blurContentId = contentId;
+        mOutput.mState.reusedClientComposition = false;
+        verify().execute().expectAFenceWasReturned();
+        EXPECT_EQ(expectCacheHit, mOutput.mState.reusedClientComposition);
+    }
+}
+
 TEST_F(OutputComposeSurfacesTest, clientCompositionIfBufferChanges) {
     LayerFE::LayerSettings r1;
     LayerFE::LayerSettings r2;

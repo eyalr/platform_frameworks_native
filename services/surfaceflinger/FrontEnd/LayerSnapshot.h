@@ -110,6 +110,7 @@ struct LayerSnapshot : public compositionengine::LayerFECompositionState {
     Rect bufferSize;
     TrackedPrimitive<FloatRect, TrackedField::kSourceBounds> croppedBufferSize;
     std::shared_ptr<renderengine::ExternalTexture> externalTexture;
+    uint64_t blurContentId = 0;
     gui::LayerMetadata layerMetadata;
     gui::LayerMetadata relativeLayerMetadata;
     bool hasReadyFrame; // used in post composition to check if there is another frame ready

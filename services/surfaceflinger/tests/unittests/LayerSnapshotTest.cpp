@@ -25,6 +25,7 @@
 #include <perfetto/protozero/scattered_heap_buffer.h>
 #include <renderengine/mock/FakeExternalTexture.h>
 
+#include "BlurBufferReuse.h"
 #include "FrontEnd/LayerHierarchy.h"
 #include "FrontEnd/LayerLifecycleManager.h"
 #include "FrontEnd/LayerSnapshotBuilder.h"
@@ -2777,6 +2778,132 @@ TEST_F(LayerSnapshotTest, snapshotContainsFilterUid) {
     UPDATE_AND_VERIFY(mSnapshotBuilder, expected);
 
     EXPECT_EQ(getSnapshot(200)->outputFilter.get().filterUid, gui::Uid{1234});
+}
+
+TEST(BlurBufferReuseUidTest, RequiresEveryUidToBeAnInRangeDecimal) {
+    using android::surfaceflinger::parseBlurBufferReuseUids;
+    EXPECT_EQ((std::vector<int>{0, 1000, 104567}), parseBlurBufferReuseUids("0,1000,104567"));
+    EXPECT_EQ((std::vector<int>{2147483647}), parseBlurBufferReuseUids("2147483647"));
+    for (const auto* invalid : {"", "*", ",1000", "1000,", "1000,,1001", "1000,+1001",
+                                "1000,-0", " 1000", "1000, 1001", "1000,0x1", "2147483648"}) {
+        EXPECT_TRUE(parseBlurBufferReuseUids(invalid).empty()) << invalid;
+    }
+}
+
+TEST_F(LayerSnapshotTest, blurContentIdTracksRawBufferSubmissions) {
+    std::vector<QueuedTransactionState> transactions(1);
+    auto& states = transactions.back().states;
+    states.emplace_back();
+    auto& update = states.back();
+    update.layerId = 1;
+    constexpr uint64_t bufferId = 77;
+    constexpr uint64_t frameNumber = 12;
+    update.externalTexture =
+            std::make_shared<renderengine::mock::FakeExternalTexture>(8u, 8u, bufferId,
+                                                                      HAL_PIXEL_FORMAT_RGBA_8888,
+                                                                      GRALLOC_USAGE_HW_TEXTURE);
+    update.state.what = layer_state_t::eBufferChanged;
+    update.state.bufferData = std::make_shared<BufferData>();
+    update.state.bufferData->frameNumber = frameNumber;
+    update.state.bufferData->flags |= BufferData::BufferDataChange::frameNumberChanged;
+    update.state.bufferData->flags |= BufferData::BufferDataChange::blurImmutableBuffer;
+    const auto applyUpdate = [&] {
+        mLifecycleManager.applyTransactions(transactions, /*ignoreUnknownLayers=*/false,
+                                            /*enableBlurBufferReuse=*/true);
+        LayerSnapshotTestBase::update(mSnapshotBuilder);
+    };
+
+    update.state.updateSurfaceDamageRegion(Region(Rect(0, 0, 4, 4)));
+    mLifecycleManager.applyTransactions(transactions);
+    LayerSnapshotTestBase::update(mSnapshotBuilder);
+    EXPECT_EQ(0u, getSnapshot(1)->blurContentId);
+
+    applyUpdate();
+    const uint64_t firstContentId = getSnapshot(1)->blurContentId;
+    ASSERT_NE(0u, firstContentId);
+
+    LayerSnapshotTestBase::update(mSnapshotBuilder);
+    EXPECT_EQ(firstContentId, getSnapshot(1)->blurContentId);
+
+    applyUpdate(); // Same buffer, frame number and explicit damage.
+    const uint64_t repeatedDamageContentId = getSnapshot(1)->blurContentId;
+    ASSERT_NE(0u, repeatedDamageContentId);
+    EXPECT_NE(firstContentId, repeatedDamageContentId);
+
+    update.state.updateSurfaceDamageRegion(Region());
+    applyUpdate(); // Explicitly empty damage.
+    const uint64_t emptyDamageContentId = getSnapshot(1)->blurContentId;
+    ASSERT_NE(0u, emptyDamageContentId);
+    EXPECT_NE(repeatedDamageContentId, emptyDamageContentId);
+
+    update.state.what = layer_state_t::eBufferChanged;
+    applyUpdate(); // No damage in the submission.
+    const uint64_t omittedDamageContentId = getSnapshot(1)->blurContentId;
+    ASSERT_NE(0u, omittedDamageContentId);
+    EXPECT_NE(emptyDamageContentId, omittedDamageContentId);
+    EXPECT_EQ(frameNumber, getSnapshot(1)->frameNumber);
+
+    // An unselected Binder sender loses the proof at ingress, even if it forwards a
+    // previously marked payload with the same buffer and frame number.
+    android::surfaceflinger::stripBlurBufferReuseProof(update.state);
+    EXPECT_TRUE(
+            update.state.bufferData->flags.test(BufferData::BufferDataChange::frameNumberChanged));
+    applyUpdate();
+    EXPECT_EQ(0u, getSnapshot(1)->blurContentId);
+    EXPECT_EQ(frameNumber, getSnapshot(1)->frameNumber);
+
+    update.externalTexture.reset();
+    update.state.bufferData = std::make_shared<BufferData>();
+    applyUpdate();
+    EXPECT_EQ(0u, getSnapshot(1)->blurContentId);
+}
+
+TEST_F(LayerSnapshotTest, blurContentIdRejectsUnprovenOrReconfiguredSources) {
+    std::vector<QueuedTransactionState> transactions(1);
+    auto& states = transactions.back().states;
+    states.emplace_back();
+    auto& update = states.back();
+    update.layerId = 1;
+    update.state.what = layer_state_t::eBufferChanged;
+    update.state.bufferData = std::make_shared<BufferData>();
+    const auto setTexture = [&](uint64_t usage) {
+        update.externalTexture =
+                std::make_shared<renderengine::mock::FakeExternalTexture>(
+                        8u, 8u, 77ull, HAL_PIXEL_FORMAT_RGBA_8888, usage);
+    };
+    const auto applyUpdate = [&] {
+        mLifecycleManager.applyTransactions(transactions, /*ignoreUnknownLayers=*/false,
+                                            /*enableBlurBufferReuse=*/true);
+        LayerSnapshotTestBase::update(mSnapshotBuilder);
+    };
+
+    setTexture(GRALLOC_USAGE_HW_TEXTURE);
+    applyUpdate();
+    EXPECT_EQ(0u, getSnapshot(1)->blurContentId);
+
+    update.state.bufferData->flags |= BufferData::BufferDataChange::blurImmutableBuffer;
+    setTexture(GRALLOC_USAGE_HW_TEXTURE | AHARDWAREBUFFER_USAGE_FRONT_BUFFER);
+    applyUpdate();
+    EXPECT_EQ(0u, getSnapshot(1)->blurContentId);
+
+    setTexture(GRALLOC_USAGE_HW_TEXTURE);
+    for (const auto sourceChange : {layer_state_t::eProducerDisconnect,
+                                    layer_state_t::eSidebandStreamChanged,
+                                    layer_state_t::eRenderCommandBufferChanged,
+                                    layer_state_t::eAutoRefreshChanged}) {
+        update.state.what = layer_state_t::eBufferChanged;
+        applyUpdate();
+        ASSERT_NE(0u, getSnapshot(1)->blurContentId);
+
+        update.state.what = sourceChange;
+        update.state.autoRefresh = true;
+        applyUpdate();
+        EXPECT_EQ(0u, getSnapshot(1)->blurContentId);
+    }
+    update.state.autoRefresh = false;
+    update.state.what = layer_state_t::eAutoRefreshChanged;
+    applyUpdate();
+    EXPECT_EQ(0u, getSnapshot(1)->blurContentId);
 }
 
 TEST_F(LayerSnapshotTest, signaledAcquireFenceIsNoFence) {

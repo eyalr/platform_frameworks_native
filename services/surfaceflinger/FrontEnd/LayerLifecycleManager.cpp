@@ -259,7 +259,8 @@ void LayerLifecycleManager::onHandlesDestroyed(
 }
 
 void LayerLifecycleManager::applyTransactions(
-        const std::vector<QueuedTransactionState>& transactions, bool ignoreUnknownLayers) {
+        const std::vector<QueuedTransactionState>& transactions, bool ignoreUnknownLayers,
+        bool enableBlurBufferReuse) {
     for (const auto& transaction : transactions) {
         for (const auto& resolvedComposerState : transaction.states) {
             const auto& clientState = resolvedComposerState.state;
@@ -294,7 +295,7 @@ void LayerLifecycleManager::applyTransactions(
             uint32_t oldParentId = layer->parentId;
             uint32_t oldRelativeParentId = layer->relativeParentId;
             uint32_t oldTouchCropId = layer->touchCropId;
-            layer->merge(resolvedComposerState);
+            layer->merge(resolvedComposerState, enableBlurBufferReuse);
             if (clientState.what & layer_state_t::eBufferChanged) {
                 layer->fenceSignaled =
                         (transaction.latchedFenceState == LatchedFenceState::LatchedSignaled ||

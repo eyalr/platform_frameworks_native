@@ -488,6 +488,7 @@ void LayerSnapshot::merge(const RequestedLayerState& requested, bool forceUpdate
     clientChanges = requested.what;
     changes = requested.changes;
     autoRefresh = requested.autoRefresh;
+    blurContentId = requested.blurContentId;
     contentDirty = requested.what & layer_state_t::CONTENT_DIRTY || autoRefresh;
     hasReadyFrame = autoRefresh;
     sidebandStreamHasFrame = requested.hasSidebandStreamFrame();

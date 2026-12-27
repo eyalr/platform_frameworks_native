@@ -139,6 +139,7 @@
 #include "Display/DebugDisplayModeConstraints.h"
 #include "Display/DisplayIdentification.h"
 #include "Display/PhysicalDisplay.h"
+#include "BlurBufferReuse.h"
 #include "DisplayDevice.h"
 #include "DisplayHardware/ComposerHal.h"
 #include "DisplayHardware/FramebufferSurface.h"
@@ -237,6 +238,19 @@ using ui::RenderIntent;
 namespace hal = android::hardware::graphics::composer::hal;
 
 namespace {
+
+bool isBlurBufferReuseEnabled() {
+    static const bool enabled =
+            base::GetBoolProperty("debug.renderengine.kawase2_buffer_reuse", false);
+    return enabled;
+}
+
+bool isBlurBufferReuseUidSelected(int uid) {
+    static const auto selectedUids = surfaceflinger::parseBlurBufferReuseUids(
+            base::GetProperty("debug.sf.kawase2_buffer_uids", ""));
+    return std::find(selectedUids.begin(), selectedUids.end(), uid) != selectedUids.end();
+}
+
 
 static constexpr int FOUR_K_WIDTH = 3840;
 static constexpr int FOUR_K_HEIGHT = 2160;
@@ -3066,7 +3080,9 @@ bool SurfaceFlinger::updateLayerSnapshots(VsyncId vsyncId, nsecs_t frameTimeNs,
                                                           update, mFrontEndDisplayInfos,
                                                           mFrontEndDisplayInfosChanged);
         }
-        mLayerLifecycleManager.applyTransactions(update.transactions);
+        const bool enableBlurBufferReuse = isBlurBufferReuseEnabled();
+        mLayerLifecycleManager.applyTransactions(update.transactions, /*ignoreUnknownLayers=*/false,
+                                                 enableBlurBufferReuse);
         mPendingDrainFuture = drainOOPRBuffers(getRenderEngine(), update.transactions,
                                                mLayerLifecycleManager, mOoprServer.get());
         mLayerLifecycleManager.onHandlesDestroyed(update.destroyedHandles);
@@ -6116,6 +6132,11 @@ status_t SurfaceFlinger::setTransactionState(TransactionState&& transactionState
     uint32_t permissions = LayerStatePermissions::getTransactionPermissions(originPid, originUid);
     transactionState.sanitize(permissions);
 
+    // Use the Binder sender captured in QueuedTransactionState::originUid. The UID
+    // selects experimental senders, whose BufferQueue ownership must still be honored.
+    const bool stripBlurProof =
+            isBlurBufferReuseEnabled() && !isBlurBufferReuseUidSelected(originUid);
+
     if (mOoprServer) {
         for (const auto& ooprTx : transactionState.mOoprTransactions) {
             mOoprServer->handleOoprTransaction(ooprTx);
@@ -6126,6 +6147,9 @@ status_t SurfaceFlinger::setTransactionState(TransactionState&& transactionState
     bool hasFrameRateChanges = false;
     auto& states = transactionState.mComposerStates;
     for (auto& composerState : states) {
+        if (CC_UNLIKELY(stripBlurProof)) {
+            surfaceflinger::stripBlurBufferReuseProof(composerState.state);
+        }
         if (composerState.state.what & layer_state_t::COMPOSITION_EFFECTS) {
             queuedWorkload |= adpf::Workload::EFFECTS;
         }
