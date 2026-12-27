@@ -52,6 +52,7 @@ struct LayerSwapChain {
     bool mNeedsPropagation = false;
     // Captured with the primary pass parameters consumed by asynchronous propagation.
     bool mClipIntermediates = false;
+    bool mAllowFinalLagSharing = false;
     bool mInitialChainAcquired = false;
     SkImageInfo mCurrentImageInfos[kMaxSurfaces];
     std::shared_ptr<AutoBackendTexture::LocalRef> mUnprotectedTextures[kMaxSurfaces];

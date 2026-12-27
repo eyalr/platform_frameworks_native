@@ -17,6 +17,9 @@
 #include <android-base/properties.h>
 #include <common/FlagManager.h>
 #include <gtest/gtest.h>
+#include <include/gpu/graphite/Context.h>
+#include <include/gpu/graphite/Recorder.h>
+#include <include/gpu/graphite/Recording.h>
 #include <renderengine/ExternalTexture.h>
 #include <renderengine/impl/ExternalTexture.h>
 #include <ui/GraphicBuffer.h>
@@ -25,6 +28,7 @@
 #include <array>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <vector>
 #include "../skia/SkiaRenderEngine.h"
 #include "../skia/filters/KawaseBlurDualFilterV2.h"
@@ -102,14 +106,105 @@ protected:
                                                            surfaceWidth, surfaceHeight);
     }
 
+    static SkIRect finalLagSharedEdge(SkISize input, SkISize output, SkISize backing, float radius) {
+        return KawaseBlurDualFilterV2::getFinalLagSharedEdge(input, output, backing, radius);
+    }
+
+    static bool pipelineAreaSparse(SkISize logical, SkISize backing) {
+        return KawaseBlurDualFilterV2::isPipelineAreaSparse(logical, backing);
+    }
+
+    static void readSurface(skgpu::graphite::Context& context, const SkSurface& surface,
+                            std::vector<uint8_t>& pixels) {
+        std::unique_ptr<const SkImage::AsyncReadResult> result;
+        const auto info = surface.imageInfo();
+        context.asyncRescaleAndReadPixels(
+                &surface, info, info.bounds(), SkImage::RescaleGamma::kSrc,
+                SkImage::RescaleMode::kNearest,
+                [](void* ctx, std::unique_ptr<const SkImage::AsyncReadResult> readback) {
+                    *static_cast<std::unique_ptr<const SkImage::AsyncReadResult>*>(ctx) =
+                            std::move(readback);
+                },
+                &result);
+        ASSERT_TRUE(context.submit(skgpu::graphite::SyncToCpu::kYes));
+        ASSERT_TRUE(result);
+        const size_t rowBytes = info.minRowBytes();
+        const auto* data = static_cast<const uint8_t*>(result->data(0));
+        pixels.resize(rowBytes * info.height());
+        for (int y = 0; y < info.height(); ++y) {
+            std::memcpy(pixels.data() + y * rowBytes, data + y * result->rowBytes(0), rowBytes);
+        }
+    }
+
+    void compareFinalLag(SkISize logicalInput, SkISize logicalOutput, float radius,
+                         bool expectShared, ui::Dataspace dataspace = ui::Dataspace::SRGB) {
+        // The recorder is idle and used serially while the RenderEngine is drained.
+        mRE->getRenderEngineTid();
+        std::lock_guard lock(mSkiaRE->mRenderingMutex);
+        auto* context = mSkiaRE->getActiveContext();
+        auto* filter = static_cast<KawaseBlurDualFilterV2*>(mSkiaRE->mBlurFilter.get());
+        const auto textures = filter->allocateBuffers(context, ui::Size(384, 384), false);
+        ASSERT_EQ(textures.size(), kMaxSurfaces);
+        auto scratch = textures[0]->getOrCreateSurface(dataspace);
+        auto source = textures[1]->getOrCreateSurface(dataspace);
+        auto reference = textures[4]->getOrCreateSurface(dataspace);
+        auto candidate = textures[5]->getOrCreateSurface(dataspace);
+        ASSERT_TRUE(source && scratch && reference && candidate);
+        const auto backing = reference->imageInfo();
+        ASSERT_EQ(backing.colorType(), kRGBA_8888_SkColorType);
+        auto* canvas = source->getCanvas();
+        canvas->clear(SK_ColorMAGENTA);
+        SkPaint paint;
+        paint.setBlendMode(SkBlendMode::kSrc);
+        for (int y = 0; y < logicalInput.height(); ++y) {
+            for (int x = 0; x < logicalInput.width(); ++x) {
+                paint.setColor(SkColorSetRGB((x * 31 + y * 13) % 256, (x * 7 + y * 89) % 256,
+                                             (x * 73 + y * 3) % 256));
+                canvas->drawIRect(SkIRect::MakeXYWH(x, y, 1, 1), paint);
+            }
+        }
+        scratch->getCanvas()->clear(SK_ColorCYAN);
+        candidate->getCanvas()->clear(SK_ColorYELLOW);
+        const auto inputInfo = backing.makeWH(logicalInput.width(), logicalInput.height());
+        const auto outputInfo = backing.makeWH(logicalOutput.width(), logicalOutput.height());
+        const auto image = source->makeTemporaryImage();
+        ASSERT_TRUE(image);
+        const auto renderReference = [&](const sk_sp<SkSurface>& target) {
+            filter->blurInto(target, outputInfo.width(), image, inputInfo.bounds(), true, radius,
+                             1.0f, filter->mUpSampleBlurEffect, "LagSharingReference");
+        };
+        renderReference(reference);
+        const bool shared = filter->shareFinalLag(candidate, scratch, image, inputInfo, outputInfo,
+                                                  radius);
+        ASSERT_EQ(shared, expectShared);
+        if (!shared) renderReference(candidate);
+
+        auto recording = context->graphiteRecorder()->snap();
+        ASSERT_TRUE(recording);
+        auto graphite = context->graphiteContext();
+        skgpu::graphite::InsertRecordingInfo recordingInfo;
+        recordingInfo.fRecording = recording.get();
+        ASSERT_TRUE(graphite->insertRecording(recordingInfo));
+        std::vector<uint8_t> referencePixels;
+        std::vector<uint8_t> candidatePixels;
+        ASSERT_NO_FATAL_FAILURE(readSurface(*graphite, *reference, referencePixels));
+        ASSERT_NO_FATAL_FAILURE(readSurface(*graphite, *candidate, candidatePixels));
+        ASSERT_EQ(referencePixels.size(), candidatePixels.size());
+        for (size_t alpha = 3; alpha < referencePixels.size(); alpha += 4) {
+            ASSERT_EQ(referencePixels[alpha], 255);
+        }
+        EXPECT_EQ(referencePixels, candidatePixels);
+    }
+
     void drawBlurFrameAndReadPixels(const DisplaySettings& display,
                                     const std::vector<LayerSettings>& layers, bool clip,
-                                    std::vector<uint8_t>& pixels) {
+                                    std::vector<uint8_t>& pixels, bool shareFinalLag = false) {
         // The render fence can signal before asynchronous propagation has completed recording.
         // Drain the threaded work queue before changing the per-filter test switch.
         mRE->getRenderEngineTid();
         auto* filter = static_cast<KawaseBlurDualFilterV2*>(mSkiaRE->mBlurFilter.get());
         filter->mEnableIntermediateClipping = clip;
+        filter->mEnableFinalLagSharing = shareFinalLag;
 
         auto result = mRE->drawLayers(display, layers, mBuffer, base::unique_fd()).get();
         ASSERT_TRUE(result.ok());
@@ -128,6 +223,44 @@ protected:
                         static_cast<const uint8_t*>(mapped) + y * strideBytes, rowBytes);
         }
         ASSERT_EQ(NO_ERROR, buffer->unlock());
+    }
+
+    void readLatestLag(const LayerSwapChain& chain, std::vector<uint8_t>& pixels) {
+        std::lock_guard lock(mSkiaRE->mRenderingMutex);
+        const int lag = 4 + (chain.mIdx + 1) % 2;
+        ASSERT_TRUE(chain.mUnprotectedTextures[lag]);
+        const auto surface =
+                chain.mUnprotectedTextures[lag]->getOrCreateSurface(chain.mCurrentOutputDataspace);
+        ASSERT_TRUE(surface);
+        ASSERT_NO_FATAL_FAILURE(
+                readSurface(*mSkiaRE->getActiveContext()->graphiteContext(), *surface, pixels));
+    }
+
+    static std::vector<LayerSettings> blurReplayLayers(size_t frame, uint32_t radius,
+                                                        float blurRight) {
+        const std::array colors{half3(1.0f, 0.0f, 0.0f), half3(0.0f, 1.0f, 0.0f),
+                                half3(0.0f, 0.0f, 1.0f), half3(0.0f, 0.0f, 0.0f)};
+        const float split = 47.0f + 13.0f * static_cast<float>(frame);
+        LayerSettings background;
+        background.geometry.boundaries = FloatRect(0, 0, 128, 256);
+        background.source.solidColor = colors[frame % colors.size()];
+        background.alpha = 1.0f;
+
+        LayerSettings right = background;
+        right.geometry.boundaries = FloatRect(53, 0, 128, 256);
+        right.source.solidColor = colors[(frame + 1) % colors.size()];
+
+        LayerSettings bottom = background;
+        bottom.geometry.boundaries = FloatRect(0, split, 128, 256);
+        bottom.source.solidColor = colors[(frame + 2) % colors.size()];
+
+        LayerSettings blur;
+        const float inset = static_cast<float>(frame % 3);
+        blur.geometry.boundaries = FloatRect(5 + inset, 7 + inset, blurRight - inset, 251 - inset);
+        blur.backgroundBlurRadius = radius;
+        blur.uniqueLayerId = 42;
+        blur.skipContentDraw = true;
+        return {background, right, bottom, blur};
     }
 
     std::unique_ptr<RenderEngine> mRE;
@@ -311,6 +444,39 @@ TEST_P(SkiaRenderEngineBlurTest, IntermediateClipKeepsGuardAndSkipsSmallOrNearly
     EXPECT_TRUE(intermediateClip(65, 8, 64, 64).isEmpty());
 }
 
+TEST_P(SkiaRenderEngineBlurTest, FinalLagSharingRequiresSaturatedPaddingAndEnoughReuse) {
+    const auto backing = SkISize::Make(96, 96);
+    EXPECT_TRUE(pipelineAreaSparse(SkISize::Make(48, 96), backing));
+    EXPECT_FALSE(pipelineAreaSparse(SkISize::Make(49, 96), backing));
+    EXPECT_FALSE(pipelineAreaSparse(SkISize::Make(1, 97), backing));
+    EXPECT_EQ(SkIRect::MakeLTRB(39, 0, 40, 96),
+              finalLagSharedEdge(SkISize::Make(17, 45), SkISize::Make(35, 91), backing, 2.5f));
+    EXPECT_EQ(SkIRect::MakeLTRB(0, 38, 96, 39),
+              finalLagSharedEdge(SkISize::Make(45, 17), SkISize::Make(91, 35), backing, 2.5f));
+    EXPECT_TRUE(finalLagSharedEdge(SkISize::Make(48, 48), backing, backing, 2.5f).isEmpty());
+    EXPECT_TRUE(finalLagSharedEdge(SkISize::Make(17, 45), SkISize::Make(35, 91), backing, 0.0f)
+                        .isEmpty());
+    EXPECT_TRUE(finalLagSharedEdge(SkISize::Make(2, 7), SkISize::Make(4, 14),
+                                   SkISize::Make(16, 16), 2.5f)
+                        .isEmpty());
+}
+
+TEST_P(SkiaRenderEngineBlurTest, SharedFinalLagMatchesEveryBackingPixel) {
+    if (GetParam()->skiaBackend() != RenderEngine::SkiaBackend::Graphite) {
+        GTEST_SKIP() << "Final lag sharing requires Graphite Vulkan";
+    }
+    ASSERT_EQ(activeBackend(), RenderEngine::SkiaBackend::Graphite);
+    ASSERT_NO_FATAL_FAILURE(
+            compareFinalLag(SkISize::Make(17, 45), SkISize::Make(35, 91), 2.5f, true));
+    ASSERT_NO_FATAL_FAILURE(
+            compareFinalLag(SkISize::Make(45, 17), SkISize::Make(91, 35), 2.5f, true,
+                            ui::Dataspace::DISPLAY_P3));
+    ASSERT_NO_FATAL_FAILURE(
+            compareFinalLag(SkISize::Make(1, 37), SkISize::Make(1, 75), 3.5f, true));
+    ASSERT_NO_FATAL_FAILURE(
+            compareFinalLag(SkISize::Make(48, 48), SkISize::Make(96, 96), 2.5f, false));
+}
+
 TEST_P(SkiaRenderEngineBlurTest, ClippedPipelineMatchesFullSurfaceWritesAcrossFrames) {
     if (GetParam()->skiaBackend() != RenderEngine::SkiaBackend::Graphite) {
         GTEST_SKIP() << "Intermediate clipping requires Graphite";
@@ -327,8 +493,6 @@ TEST_P(SkiaRenderEngineBlurTest, ClippedPipelineMatchesFullSurfaceWritesAcrossFr
     const BlurSwapChainKey optimizedKey(optimizedDisplay.namePlusId, std::nullopt, -1);
     const BlurSwapChainKey referenceKey(referenceDisplay.namePlusId, std::nullopt, -1);
 
-    const std::array colors{half3(1.0f, 0.0f, 0.0f), half3(0.0f, 1.0f, 0.0f),
-                            half3(0.0f, 0.0f, 1.0f), half3(0.0f, 0.0f, 0.0f)};
     // Radius 30 has a fractional interior upsample. Radius 60 uses all three cascade levels.
     const std::array radii{60u, 30u, 60u, 17u, 30u, 60u};
     std::vector<uint8_t> referencePixels;
@@ -337,27 +501,7 @@ TEST_P(SkiaRenderEngineBlurTest, ClippedPipelineMatchesFullSurfaceWritesAcrossFr
     for (size_t replay = 0; replay <= radii.size(); ++replay) {
         SCOPED_TRACE(replay);
         const size_t frame = std::min(replay, radii.size() - 1);
-        const float split = 47.0f + 13.0f * static_cast<float>(frame);
-        LayerSettings background;
-        background.geometry.boundaries = FloatRect(0, 0, 128, 256);
-        background.source.solidColor = colors[frame % colors.size()];
-        background.alpha = 1.0f;
-
-        LayerSettings right = background;
-        right.geometry.boundaries = FloatRect(53, 0, 128, 256);
-        right.source.solidColor = colors[(frame + 1) % colors.size()];
-
-        LayerSettings bottom = background;
-        bottom.geometry.boundaries = FloatRect(0, split, 128, 256);
-        bottom.source.solidColor = colors[(frame + 2) % colors.size()];
-
-        LayerSettings blur;
-        const float inset = static_cast<float>(frame % 3);
-        blur.geometry.boundaries = FloatRect(5 + inset, 7 + inset, 123 - inset, 251 - inset);
-        blur.backgroundBlurRadius = radii[frame];
-        blur.uniqueLayerId = 42;
-        blur.skipContentDraw = true;
-        const std::vector<LayerSettings> layers{background, right, bottom, blur};
+        const auto layers = blurReplayLayers(frame, radii[frame], 123.0f);
 
         ASSERT_NO_FATAL_FAILURE(
                 drawBlurFrameAndReadPixels(referenceDisplay, layers, false, referencePixels));
@@ -378,6 +522,63 @@ TEST_P(SkiaRenderEngineBlurTest, ClippedPipelineMatchesFullSurfaceWritesAcrossFr
         EXPECT_EQ(optimized->second->mIdx, replay % 2);
         EXPECT_FALSE(reference->second->mClipIntermediates);
         EXPECT_EQ(optimized->second->mClipIntermediates, replay != 0);
+    }
+}
+
+TEST_P(SkiaRenderEngineBlurTest, SharedFinalLagMatchesClippedPipelineAcrossFrames) {
+    if (GetParam()->skiaBackend() != RenderEngine::SkiaBackend::Graphite) {
+        GTEST_SKIP() << "Final lag sharing requires Graphite Vulkan";
+    }
+    ASSERT_EQ(activeBackend(), RenderEngine::SkiaBackend::Graphite);
+
+    DisplaySettings candidateDisplay;
+    candidateDisplay.namePlusId = "shared_final_lag";
+    candidateDisplay.physicalDisplay = Rect(0, 0, 128, 256);
+    candidateDisplay.clip = candidateDisplay.physicalDisplay;
+    candidateDisplay.outputDataspace = ui::Dataspace::SRGB;
+    DisplaySettings referenceDisplay = candidateDisplay;
+    referenceDisplay.namePlusId = "unshared_final_lag";
+    const BlurSwapChainKey candidateKey(candidateDisplay.namePlusId, std::nullopt, -1);
+    const BlurSwapChainKey referenceKey(referenceDisplay.namePlusId, std::nullopt, -1);
+
+    const std::array radii{60u, 60u, 12u, 30u};
+    std::vector<uint8_t> referencePixels;
+    std::vector<uint8_t> candidatePixels;
+    for (size_t replay = 0; replay <= radii.size(); ++replay) {
+        SCOPED_TRACE(replay);
+        const size_t frame = std::min(replay, radii.size() - 1);
+        const auto layers = blurReplayLayers(frame, radii[frame], 85.0f);
+        ASSERT_NO_FATAL_FAILURE(
+                drawBlurFrameAndReadPixels(referenceDisplay, layers, true, referencePixels));
+        ASSERT_NO_FATAL_FAILURE(
+                drawBlurFrameAndReadPixels(candidateDisplay, layers, true, candidatePixels, true));
+        EXPECT_EQ(referencePixels, candidatePixels);
+
+        const auto& chains = getActiveBlurSwapChains();
+        const auto reference = chains.find(referenceKey);
+        const auto candidate = chains.find(candidateKey);
+        ASSERT_NE(reference, chains.end());
+        ASSERT_NE(candidate, chains.end());
+        const auto& ref = *reference->second;
+        const auto& opt = *candidate->second;
+        EXPECT_TRUE(ref.mInitialChainAcquired && opt.mInitialChainAcquired);
+        EXPECT_FALSE(ref.mNeedsPropagation || opt.mNeedsPropagation);
+        EXPECT_EQ(ref.mIdx, replay % 2);
+        EXPECT_EQ(opt.mIdx, replay % 2);
+        EXPECT_EQ(ref.mClipIntermediates, replay != 0);
+        EXPECT_EQ(opt.mClipIntermediates, replay != 0);
+        EXPECT_FALSE(ref.mAllowFinalLagSharing);
+        EXPECT_EQ(opt.mAllowFinalLagSharing, replay != 0);
+        ASSERT_GT(opt.mFilterPasses, 0);
+        EXPECT_EQ(opt.mFilterDepth < 1.0f, radii[frame] == 12u);
+        // All frames have shareable padding, including the fractional fallback.
+        EXPECT_FALSE(finalLagSharedEdge(opt.mCurrentImageInfos[1].dimensions(),
+                                        opt.mCurrentImageInfos[0].dimensions(),
+                                        SkISize::Make(64, 64), opt.mStep)
+                             .isEmpty());
+        ASSERT_NO_FATAL_FAILURE(readLatestLag(ref, referencePixels));
+        ASSERT_NO_FATAL_FAILURE(readLatestLag(opt, candidatePixels));
+        EXPECT_EQ(referencePixels, candidatePixels);
     }
 }
 

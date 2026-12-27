@@ -18,6 +18,7 @@
 
 #include <SkCanvas.h>
 #include <SkImage.h>
+#include <SkPaint.h>
 #include <SkRuntimeEffect.h>
 #include <SkSurface.h>
 #include <common/FlagManager.h>
@@ -102,9 +103,23 @@ private:
 
     // The device test disables this to render a full-write reference through the same pipeline.
     bool mEnableIntermediateClipping = true;
+    bool mEnableFinalLagSharing;
 
     static SkIRect getIntermediateClip(const SkImageInfo& logicalOutput, int surfaceWidth,
                                        int surfaceHeight);
+
+    static bool isPipelineAreaSparse(const SkISize& logical, const SkISize& backing);
+
+    static SkIRect getFinalLagSharedEdge(const SkISize& logicalInput, const SkISize& logicalOutput,
+                                        const SkISize& backing, float radius);
+
+    SkPaint makeBlurPaint(sk_sp<SkShader> input, const SkIRect& srcRect,
+                          const SkMatrix& srcRectToInputMatrix, bool inputEdgesNeedClamp,
+                          float radius, float alpha, const sk_sp<SkRuntimeEffect>& blurEffect) const;
+
+    bool shareFinalLag(const sk_sp<SkSurface>& target, const sk_sp<SkSurface>& scratch,
+                       const sk_sp<SkImage>& source, const SkImageInfo& logicalInput,
+                       const SkImageInfo& logicalOutput, float radius) const;
 
     void blurInto(const sk_sp<SkSurface>& drawSurface, const int destWidth,
                   const sk_sp<SkImage>& readImage, const SkIRect& srcRect,

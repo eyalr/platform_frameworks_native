@@ -19,6 +19,7 @@
 #include "KawaseBlurDualFilterV2.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 
 #include <SkAlphaType.h>
@@ -130,7 +131,11 @@ const SkString kEffectSource_KawaseBlurDualFilterV2_UpSampleBlurEffect(R"(
 KawaseBlurDualFilterV2::KawaseBlurDualFilterV2(RuntimeEffectManager& effectManager,
                                                const SkiaCapture& capture,
                                                AutoBackendTexture::CleanupManager& cleanupMgr)
-      : BlurFilter(effectManager), mTextureCleanupMgr(cleanupMgr), mCapture(capture) {
+      : BlurFilter(effectManager),
+        mTextureCleanupMgr(cleanupMgr),
+        mCapture(capture),
+        mEnableFinalLagSharing(
+                base::GetBoolProperty("debug.renderengine.kawase2_final_lag_sharing", false)) {
     mQuarterResDownSampleBlurEffect =
             effectManager.mKnownEffects[kKawaseBlurDualFilterV2_QuarterResDownSampleBlurEffect];
     mHalfResDownSampleBlurEffect =
@@ -163,6 +168,58 @@ SkIRect KawaseBlurDualFilterV2::getIntermediateClip(const SkImageInfo& logicalOu
     return SkIRect::MakeWH(clipWidth, clipHeight);
 }
 
+bool KawaseBlurDualFilterV2::isPipelineAreaSparse(const SkISize& logical, const SkISize& backing) {
+    if (logical.isEmpty() || logical.width() > backing.width() ||
+        logical.height() > backing.height()) {
+        return false;
+    }
+    // Each subsequent backing level rounds down, and the intermediate clip's
+    // two-texel guard covers rounding of the logical level. Its coverage
+    // fraction cannot shrink below the initial logical coverage.
+    return int64_t{logical.width()} * logical.height() <=
+            int64_t{backing.width()} * backing.height() / 2;
+}
+
+SkIRect KawaseBlurDualFilterV2::getFinalLagSharedEdge(const SkISize& logicalInput,
+                                                      const SkISize& logicalOutput,
+                                                      const SkISize& backing, float radius) {
+    if (logicalInput.isEmpty() || logicalOutput.isEmpty() ||
+        logicalInput.width() > logicalOutput.width() ||
+        logicalInput.height() > logicalOutput.height() || logicalOutput.width() > backing.width() ||
+        logicalOutput.height() > backing.height() || !std::isfinite(radius) || radius <= 0.0f) {
+        return SkIRect::MakeEmpty();
+    }
+
+    constexpr int64_t kMinSavedPixels = 256;
+    const int64_t area = int64_t{backing.width()} * backing.height();
+    if ((logicalOutput.width() > backing.width() / 2 &&
+         logicalOutput.height() > backing.height() / 2) ||
+        area < kMinSavedPixels + std::min(backing.width(), backing.height())) {
+        return SkIRect::MakeEmpty();
+    }
+
+    // blurInto scales both axes using the logical widths. Every tap lies
+    // within radius of the fragment center. Require the closest tap to clear
+    // the upper coordinate clamp by an extra source texel to cover rounding.
+    const float scale = static_cast<float>(logicalOutput.width()) / logicalInput.width();
+    const auto edge = [scale, radius](int src, int dst, int extent) {
+        const double first = std::ceil((src + 0.5) * scale + radius - 0.5);
+        return first >= extent ? extent : std::max(dst, static_cast<int>(first));
+    };
+    const int x = edge(logicalInput.width(), logicalOutput.width(), backing.width());
+    const int y = edge(logicalInput.height(), logicalOutput.height(), backing.height());
+    const int64_t reuseX = int64_t{backing.width() - x} * backing.height();
+    const int64_t reuseY = int64_t{backing.height() - y} * backing.width();
+    const int64_t bestReuse = std::max(reuseX, reuseY);
+    const int64_t seedLength = reuseX >= reuseY ? backing.height() : backing.width();
+    // The extra render pass needs a large tail to amortize the load and store.
+    if (bestReuse < area - area / 2 || bestReuse - seedLength < kMinSavedPixels) {
+        return SkIRect::MakeEmpty();
+    }
+    return reuseX >= reuseY ? SkIRect::MakeLTRB(x, 0, x + 1, backing.height())
+                           : SkIRect::MakeLTRB(0, y, backing.width(), y + 1);
+}
+
 void KawaseBlurDualFilterV2::blurInto(const sk_sp<SkSurface>& drawSurface, const int destWidth,
                                       const sk_sp<SkImage>& readImage, const SkIRect& srcRect,
                                       const bool inputEdgesNeedClamp, const float radius,
@@ -177,11 +234,11 @@ void KawaseBlurDualFilterV2::blurInto(const sk_sp<SkSurface>& drawSurface, const
              logicalOutput);
 }
 
-void KawaseBlurDualFilterV2::blurInto(const sk_sp<SkSurface>& drawSurface, sk_sp<SkShader> input,
-                                      const SkIRect& srcRect, const SkMatrix& srcRectToInputMatrix,
-                                      const bool inputEdgesNeedClamp, const float radius,
-                                      const float alpha, const sk_sp<SkRuntimeEffect>& blurEffect,
-                                      const char* label, const SkImageInfo* logicalOutput) const {
+SkPaint KawaseBlurDualFilterV2::makeBlurPaint(sk_sp<SkShader> input, const SkIRect& srcRect,
+                                             const SkMatrix& srcRectToInputMatrix,
+                                             const bool inputEdgesNeedClamp, const float radius,
+                                             const float alpha,
+                                             const sk_sp<SkRuntimeEffect>& blurEffect) const {
     // Using preallocated textures that may be larger than the current blur region could lead to
     // bilinear filtering sampling beyond the desired bounds. This is prevented by insetting srcRect
     // slightly more than 0.5 texel (with a tiny epsilon to avoid rounding ambiguity on some
@@ -224,6 +281,16 @@ void KawaseBlurDualFilterV2::blurInto(const sk_sp<SkSurface>& drawSurface, sk_sp
         paint.setShader(blurBuilder.makeShader(nullptr));
     }
     paint.setBlendMode(alpha == 1.0f ? SkBlendMode::kSrc : SkBlendMode::kSrcOver);
+    return paint;
+}
+
+void KawaseBlurDualFilterV2::blurInto(const sk_sp<SkSurface>& drawSurface, sk_sp<SkShader> input,
+                                      const SkIRect& srcRect, const SkMatrix& srcRectToInputMatrix,
+                                      const bool inputEdgesNeedClamp, const float radius,
+                                      const float alpha, const sk_sp<SkRuntimeEffect>& blurEffect,
+                                      const char* label, const SkImageInfo* logicalOutput) const {
+    const SkPaint paint = makeBlurPaint(std::move(input), srcRect, srcRectToInputMatrix,
+                                        inputEdgesNeedClamp, radius, alpha, blurEffect);
 
     SkiaCapture::OffscreenState captureState;
     SkCanvas* canvas = mCapture.tryOffscreenCapture(drawSurface.get(), &captureState);
@@ -244,6 +311,78 @@ void KawaseBlurDualFilterV2::blurInto(const sk_sp<SkSurface>& drawSurface, sk_sp
     }
 
     mCapture.endOffscreenCapture(&captureState);
+}
+
+bool KawaseBlurDualFilterV2::shareFinalLag(const sk_sp<SkSurface>& target,
+                                           const sk_sp<SkSurface>& scratch,
+                                           const sk_sp<SkImage>& source,
+                                           const SkImageInfo& logicalInput,
+                                           const SkImageInfo& logicalOutput, float radius) const {
+    const SkImageInfo targetInfo = target->imageInfo();
+    const SkISize backing = targetInfo.dimensions();
+    const SkIRect stamp = getFinalLagSharedEdge(logicalInput.dimensions(),
+                                                logicalOutput.dimensions(), backing, radius);
+    if (stamp.isEmpty() || !source || logicalInput.width() > source->width() ||
+        logicalInput.height() > source->height() || scratch->imageInfo() != targetInfo ||
+        targetInfo.colorType() != kRGBA_8888_SkColorType ||
+        targetInfo.alphaType() == kUnpremul_SkAlphaType || mCapture.isCaptureRunning()) {
+        return false;
+    }
+    SkCanvas* scratchCanvas = scratch->getCanvas();
+    SkCanvas* targetCanvas = target->getCanvas();
+    if (scratchCanvas->getLocalToDevice() != SkM44() ||
+        targetCanvas->getLocalToDevice() != SkM44() || !scratchCanvas->isClipRect() ||
+        !targetCanvas->isClipRect() || !scratchCanvas->getDeviceClipBounds().contains(stamp) ||
+        targetCanvas->getDeviceClipBounds() != targetInfo.bounds()) {
+        return false;
+    }
+
+    const float scale = static_cast<float>(logicalOutput.width()) / logicalInput.width();
+    const SkPaint upsample = makeBlurPaint(
+            source->makeShader(SkTileMode::kClamp, SkTileMode::kClamp,
+                               SkSamplingOptions(SkFilterMode::kLinear, SkMipmapMode::kNone)),
+            logicalInput.bounds(), SkMatrix::Scale(scale, scale), true, radius, 1.0f,
+            mUpSampleBlurEffect);
+
+    // The downsample chain has consumed node 0, and the opaque final pass
+    // only reads node 1. Record the seed before taking a temporary view.
+    SFTRACE_NAME("KawaseBlur_ShareFinalLagEdge");
+    {
+        SkAutoCanvasRestore restore(scratchCanvas, true);
+        scratchCanvas->clipIRect(stamp);
+        scratchCanvas->drawPaint(upsample);
+    }
+    const auto stampedImage = scratch->makeTemporaryImage();
+    if (!stampedImage) return false;
+    // Both surfaces use the same encoding. Read the seed texels directly.
+    auto sharedEdge = stampedImage->makeRawShader(SkTileMode::kClamp, SkTileMode::kClamp,
+                                                   SkSamplingOptions(SkFilterMode::kNearest));
+    if (!sharedEdge) return false;
+    const SkRect texelCenters = SkRect::Make(stamp).makeInset(0.5f, 0.5f);
+    SkPaint tailPaint;
+    tailPaint.setBlendMode(SkBlendMode::kSrc);
+    tailPaint.setShader(SkShaders::CoordClamp(std::move(sharedEdge), texelCenters));
+
+    const bool horizontalPadding = stamp.height() == backing.height();
+    const SkIRect interior =
+            SkIRect::MakeWH(horizontalPadding ? stamp.fLeft : backing.width(),
+                            horizontalPadding ? backing.height() : stamp.fTop);
+    const SkIRect tail =
+            SkIRect::MakeLTRB(stamp.fLeft, stamp.fTop, backing.width(), backing.height());
+    // Graphite folds the clear into the render-pass load op. The separate
+    // rects keep image sampling in uniform control flow at the seam.
+    targetCanvas->clear(SK_ColorTRANSPARENT);
+    {
+        SkAutoCanvasRestore restore(targetCanvas, true);
+        targetCanvas->clipIRect(tail);
+        targetCanvas->drawPaint(tailPaint);
+    }
+    {
+        SkAutoCanvasRestore restore(targetCanvas, true);
+        targetCanvas->clipIRect(interior);
+        targetCanvas->drawPaint(upsample);
+    }
+    return true;
 }
 
 // Calculates the parameters for the multi-pass Kawase-like dual filtering blur.
@@ -382,9 +521,23 @@ sk_sp<SkImage> KawaseBlurDualFilterV2::generateTemporaryImage(
                             i);
     }
 
-    const bool clipIntermediates = usesPipelinedRendering && isGraphite && !isProtected &&
+    const bool canOptimizePipeline = usesPipelinedRendering && isGraphite && !isProtected &&
             swapChain->mInitialChainAcquired && !targetBlurRect.isEmpty() &&
-            !mCapture.isCaptureRunning() && mEnableIntermediateClipping;
+            (mEnableIntermediateClipping || mEnableFinalLagSharing);
+    bool clipIntermediates = false;
+    bool allowFinalLagSharing = false;
+    if (canOptimizePipeline) {
+        const auto logical = imageInfos[0].dimensions();
+        const auto backing = surfaces[0]->imageInfo().dimensions();
+        const bool sparse = isPipelineAreaSparse(logical, backing);
+        // An oversized logical rectangle may fit a later level after rounding.
+        const bool oversized =
+                logical.width() > backing.width() || logical.height() > backing.height();
+        if ((sparse || oversized) && !mCapture.isCaptureRunning()) {
+            clipIntermediates = mEnableIntermediateClipping;
+            allowFinalLagSharing = sparse && mEnableFinalLagSharing;
+        }
+    }
 
     // Start by downscaling and doing the first blur pass
     {
@@ -423,6 +576,7 @@ sk_sp<SkImage> KawaseBlurDualFilterV2::generateTemporaryImage(
             chain.mCurrentImageInfos[k] = imageInfos[k];
         }
         chain.mClipIntermediates = clipIntermediates;
+        chain.mAllowFinalLagSharing = allowFinalLagSharing;
         chain.mNeedsPropagation = true;
     }
 
@@ -459,6 +613,7 @@ void KawaseBlurDualFilterV2::firstFrame(LayerSwapChain* swapChain) {
     if (!swapChain) return;
     swapChain->mInitialChainAcquired = false;
     swapChain->mClipIntermediates = false;
+    swapChain->mAllowFinalLagSharing = false;
 }
 
 bool KawaseBlurDualFilterV2::swapChains(LayerSwapChain* swapChain) {
@@ -525,8 +680,13 @@ bool KawaseBlurDualFilterV2::swapChains(LayerSwapChain* swapChain) {
                      true, 0, 1.0f, mUpSampleBlurEffect, "UpsampleLagPrimeAsync");
         }
 
-        blurInto(targetSurface, chain.mCurrentImageInfos[i].width(),
-                 cascadeNodes[i + 1]->makeTemporaryImage(),
+        const auto source = cascadeNodes[i + 1]->makeTemporaryImage();
+        if (i == 0 && alpha == 1.0f && chain.mAllowFinalLagSharing && !chain.mCurrentIsProtected &&
+            shareFinalLag(targetSurface, cascadeNodes[0], source, chain.mCurrentImageInfos[i + 1],
+                          chain.mCurrentImageInfos[i], chain.mStep)) {
+            continue;
+        }
+        blurInto(targetSurface, chain.mCurrentImageInfos[i].width(), source,
                  chain.mCurrentImageInfos[i + 1].bounds(), true, chain.mStep, alpha,
                  mUpSampleBlurEffect, "UpsampleAsync",
                  clipIntermediates && i > 0 ? &chain.mCurrentImageInfos[i] : nullptr);
