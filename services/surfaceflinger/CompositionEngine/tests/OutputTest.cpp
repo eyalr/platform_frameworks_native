@@ -40,6 +40,7 @@
 #include <renderengine/mock/RenderEngine.h>
 #include <ui/Rect.h>
 #include <ui/Region.h>
+#include <utils/NativeHandle.h>
 
 #include "CallOrderStateMachineHelper.h"
 #include "RegionMatcher.h"
@@ -5329,7 +5330,8 @@ TEST_F(OutputUpdateAndWriteCompositionStateTest, handlesBlurRegionRequests) {
     EXPECT_CALL(*layer3.outputLayer, requiresClientComposition()).WillRepeatedly(Return(false));
     EXPECT_CALL(*layer3.outputLayer, getOutput()).WillRepeatedly(ReturnRef(*mOutput));
 
-    BlurRegion region;
+    BlurRegion region{};
+    region.blurRadius = 10;
     layer2.layerFEState.blurRegions.push_back(region);
     layer2.layerFEState.isOpaque = false;
 
@@ -5345,6 +5347,76 @@ TEST_F(OutputUpdateAndWriteCompositionStateTest, handlesBlurRegionRequests) {
     mOutput->updateCompositionState(args);
     mOutput->planComposition();
     mOutput->writeCompositionState(args);
+}
+
+struct OutputBackgroundCompositionTest : public OutputTest {
+    OutputBackgroundCompositionTest() {
+        mOutput->editState().isEnabled = true;
+        for (auto* layer : {&mBackdrop, &mLowerLayer, &mUpperLayer}) {
+            layer->layerFEState.isOpaque = false;
+            EXPECT_CALL(*layer->outputLayer, getOutput()).WillRepeatedly(ReturnRef(*mOutput));
+            injectOutputLayer(*layer);
+        }
+    }
+
+    void updateAndExpectClientComposition(bool backdrop, bool lower, bool upper) {
+        EXPECT_CALL(*mBackdrop.outputLayer, updateCompositionState(true, backdrop, _, _));
+        EXPECT_CALL(*mLowerLayer.outputLayer, updateCompositionState(true, lower, _, _));
+        EXPECT_CALL(*mUpperLayer.outputLayer, updateCompositionState(true, upper, _, _));
+        CompositionRefreshArgs args;
+        args.updatingGeometryThisFrame = true;
+        mOutput->updateCompositionState(args);
+    }
+
+    InjectedLayer mBackdrop;
+    InjectedLayer mLowerLayer;
+    InjectedLayer mUpperLayer;
+};
+
+TEST_F(OutputBackgroundCompositionTest, ignoredBlursDoNotForceClientComposition) {
+    mLowerLayer.layerFEState.backgroundBlurRadius = 10;
+    mLowerLayer.outputLayerState.ignoreBlur = true;
+    BlurRegion region{};
+    region.blurRadius = 15;
+    mUpperLayer.layerFEState.blurRegions = {region};
+    mUpperLayer.outputLayerState.ignoreBlur = true;
+    updateAndExpectClientComposition(false, false, false);
+
+    mLowerLayer.outputLayerState.ignoreBlur = false;
+    updateAndExpectClientComposition(true, true, false);
+}
+
+TEST_F(OutputBackgroundCompositionTest, onlyPositiveRegionRadiiRequireBackgroundComposition) {
+    BlurRegion zeroRadius{};
+    BlurRegion positiveRadius{};
+    positiveRadius.blurRadius = 10;
+    mLowerLayer.layerFEState.blurRegions = {zeroRadius, zeroRadius};
+    updateAndExpectClientComposition(false, false, false);
+
+    mLowerLayer.layerFEState.blurRegions.push_back(positiveRadius);
+    mUpperLayer.layerFEState.blurRegions = {zeroRadius};
+    updateAndExpectClientComposition(true, true, false);
+}
+
+TEST_F(OutputBackgroundCompositionTest, textureSamplingBehindStillForcesClientComposition) {
+    mLowerLayer.layerFEState.backgroundBlurRadius = 10;
+    mLowerLayer.outputLayerState.ignoreBlur = true;
+    mLowerLayer.layerFEState.isTextureSamplingBehind = true;
+    updateAndExpectClientComposition(true, true, false);
+}
+
+TEST_F(OutputBackgroundCompositionTest, sidebandAboveBlurStillPreventsForcedComposition) {
+    mLowerLayer.layerFEState.backgroundBlurRadius = 10;
+    mUpperLayer.layerFEState.sidebandStream = NativeHandle::create(native_handle_create(0, 0), true);
+    ASSERT_NE(nullptr, mUpperLayer.layerFEState.sidebandStream);
+    updateAndExpectClientComposition(false, false, false);
+}
+
+TEST_F(OutputBackgroundCompositionTest, unsupportedProtectedContentStillPreventsForcedComposition) {
+    mLowerLayer.layerFEState.backgroundBlurRadius = 10;
+    mUpperLayer.layerFEState.hasProtectedContent = true;
+    EXPECT_CALL(mRenderEngine, supportsProtectedContent()).WillOnce(Return(false));
+    updateAndExpectClientComposition(false, false, false);
 }
 
 TEST_F(OutputUpdateAndWriteCompositionStateTest, assignsDisplayProfileBasedOnLayerPriority) {
