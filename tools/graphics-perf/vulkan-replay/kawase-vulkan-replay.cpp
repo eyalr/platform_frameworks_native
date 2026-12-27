@@ -12,6 +12,7 @@
 #include <iostream>
 #include <iterator>
 #include <limits>
+#include <memory>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -43,6 +44,7 @@ struct Options {
     std::string csv;
     uint32_t deviceIndex = 0;
     unsigned samples = 40;
+    unsigned exactOrderSeed = 0x57e3ab2f;
     bool forceCore = false;
     bool pilot = false;
     bool useStamp = false;
@@ -52,6 +54,11 @@ struct Options {
     bool baselineOnly = false;
     bool enableValidationLayer = false;
     bool damage = false;
+    bool exact = false;
+    bool exactStamp = false;
+    bool exactSmallOnly = false;
+    bool exactNegative = false;
+    bool recordCost = false;
     bool damageDenseOnly = false;
     std::string damageFault;
 };
@@ -74,6 +81,8 @@ Options options(int argc, char** argv) {
         } else if (flag == "--samples") {
             result.samples = std::stoul(argument());
             samplesSpecified = true;
+        } else if (flag == "--exact-order-seed") {
+            result.exactOrderSeed = std::stoul(argument());
         } else if (flag == "--csv") {
             result.csv = argument();
         } else if (flag == "--force-core") {
@@ -94,8 +103,20 @@ Options options(int argc, char** argv) {
             result.damage = true;
             result.useStamp = true;
             result.damageDenseOnly |= flag == "--damage-dense-only";
+        } else if (flag == "--exact-small-only") {
+            result.exact = true;
+            result.exactStamp = true;
+            result.exactSmallOnly = true;
+            result.useStamp = true;
+        } else if (flag == "--exact" || flag == "--exact-negative" || flag == "--exact-stamp") {
+            result.exact = true;
+            result.exactStamp |= flag == "--exact-stamp";
+            result.exactNegative |= flag == "--exact-negative";
+            result.useStamp = true;
         } else if (flag == "--damage-negative") {
             result.damageFault = argument();
+        } else if (flag == "--record-cost") {
+            result.recordCost = true;
         } else if (flag == "--validation") {
             result.enableValidationLayer = true;
         } else {
@@ -105,7 +126,14 @@ Options options(int argc, char** argv) {
     if (result.damage && !samplesSpecified) {
         result.samples = result.damageFault.empty() ? 42 : 0;
     }
-    if (result.shaders.empty() || (result.requireShared && result.baselineOnly) ||
+    if (result.exact && !samplesSpecified) {
+        result.samples = result.exactNegative ? 0 : result.recordCost ? 6000 : 18;
+    }
+    if ((result.exactSmallOnly && result.exactNegative) ||
+        (result.recordCost && (!result.exact || result.exactNegative)) ||
+        (result.exact && (result.damage || result.samples % 6 || result.requireShared ||
+                          result.measureShared || (result.exactNegative && result.samples))) ||
+        result.shaders.empty() || (result.requireShared && result.baselineOnly) ||
         (result.useStamp && (result.baselineOnly || result.forceCore || result.pilot)) ||
         (result.loadScratch && !result.useStamp) ||
         (result.damage && (result.samples % 6 || result.requireShared || result.measureShared)) ||
@@ -119,7 +147,7 @@ Options options(int argc, char** argv) {
                                  "[--baseline-only] [--require-shared] [--force-core] "
                                  "[--stamp [--load-scratch] | --conditional-pilot] [--measure-shared] "
                                  "[--damage [--damage-negative stale|clip-padding] | "
-                                 "--damage-dense-only]");
+                                 "--damage-dense-only] [--exact [--exact-stamp] | --exact-negative] [--exact-order-seed N] [--record-cost] [--exact-small-only]");
     }
     return result;
 }
@@ -278,6 +306,7 @@ struct Sample {
     double hostMicroseconds;
     double processMicroseconds;
     double gpuMicroseconds;
+    double recordMicroseconds = 0;
 };
 }
 
@@ -285,6 +314,20 @@ namespace {
 class Replay {
 public:
     enum class Mode { Baseline, FullQuads, CoreQuads, Stamp };
+    enum class ExactHistory { Comparable, NewGeometry, Ineligible };
+    struct ExactResources {
+        Image priorInput;
+        Image priorLag;
+        std::array<Image, 2> masks;
+        VkFramebuffer priorLagFramebuffer{};
+        std::array<VkFramebuffer, 2> maskFramebuffers{};
+        std::array<VkExtent2D, 2> maskBackings{};
+        VkDescriptorSet copy{};
+        VkDescriptorSet compare{};
+        std::array<VkDescriptorSet, 2> reduce{};
+        std::array<VkDescriptorSet, 2> finish{};
+    };
+
     struct Target {
         explicit Target(Replay& parent) : replay(parent) {}
         ~Target();
@@ -299,11 +342,14 @@ public:
         VkDescriptorSet descriptor{};
         VkDescriptorSet scratchDescriptor{};
         VkCommandBuffer command{};
+        std::unique_ptr<ExactResources> exact;
     };
 
     ~Replay();
     void initialize(const Options& opts);
     bool run(const Case& test, unsigned samples, std::ostream* csv);
+    bool runExact(const Case& test, VkRect2D edit, bool alphaOnly, ExactHistory history,
+                  bool injectFault, unsigned samples, std::ostream* csv);
     bool runDamage(const Case& test, VkRect2D changedSource, bool expectPartial,
                    unsigned samples, const std::string& fault, std::ostream* csv);
 
@@ -311,6 +357,10 @@ private:
     void initializeDevice(const Options& opts);
     void initializeGraphics(const std::string& directory);
     void prepare(Target& target, const Case& test);
+    void prepareExact(Target& target, const Case& test);
+    void recordExact(VkCommandBuffer command, const Target& target, const Case& test);
+    VkDescriptorSet imageSet(std::initializer_list<VkDescriptorImageInfo> images);
+    VkFramebuffer framebuffer(const Image& image, VkExtent2D size);
     VkShaderModule shader(const std::string& file);
     VkPipeline pipeline(VkShaderModule vertex, VkShaderModule fragment);
     void createImage(Image& image, VkExtent2D extent, VkImageUsageFlags usage);
@@ -323,7 +373,7 @@ private:
                   const StampRegions* stamp = nullptr, const VkRect2D* damage = nullptr);
     void upload(const Target& target, const Case& test, VkImageLayout oldLayout,
                 const std::vector<uint8_t>* sourceOverride = nullptr);
-    std::vector<uint8_t> read(const Target& target, const Case& test);
+    std::vector<uint8_t> read(const Target& target, const Case& test, const Image* mask = nullptr);
     const char* modeName() const;
     std::string variantName() const;
     uint32_t tailStart(const Case& test) const;
@@ -353,11 +403,19 @@ private:
     VkPipeline sharedY{};
     VkPipeline instrumentedY{};
     VkPipeline stampCopy{};
+    VkPipeline copyInput{};
+    VkPipeline reduceInput{};
+    VkPipeline reduceMask{};
+    VkPipeline exactFinal{};
     bool pilot{};
     bool loadScratch{};
     bool requireShared{};
     bool measureShared{};
     bool damageReplay{};
+    bool exactReplay{};
+    bool exactStamp{};
+    unsigned exactOrderSeed{};
+    bool recordCost{};
 };
 
 Replay::Target::~Target() {
@@ -367,7 +425,22 @@ Replay::Target::~Target() {
     if (scratchDescriptor) vkFreeDescriptorSets(device, replay.descriptors, 1, &scratchDescriptor);
     vkDestroyFramebuffer(device, scratchFramebuffer, nullptr);
     vkDestroyFramebuffer(device, framebuffer, nullptr);
-    for (const auto& image : {source, color, scratch}) {
+    if (exact) {
+        for (const auto set : {exact->copy, exact->compare, exact->reduce[0], exact->reduce[1],
+                               exact->finish[0], exact->finish[1]}) {
+            if (set) vkFreeDescriptorSets(device, replay.descriptors, 1, &set);
+        }
+        for (const auto fb : {exact->priorLagFramebuffer, exact->maskFramebuffers[0],
+                              exact->maskFramebuffers[1]}) {
+            vkDestroyFramebuffer(device, fb, nullptr);
+        }
+    }
+    std::vector<Image> images{source, color, scratch};
+    if (exact) {
+        images.insert(images.end(), {exact->priorInput, exact->priorLag, exact->masks[0],
+                                     exact->masks[1]});
+    }
+    for (const auto& image : images) {
         vkDestroyImageView(device, image.view, nullptr);
         vkDestroyImage(device, image.image, nullptr);
         vkFreeMemory(device, image.memory, nullptr);
@@ -378,6 +451,9 @@ Replay::Target::~Target() {
 
 Replay::~Replay() {
     if (device) {
+        for (const auto pipeline : {copyInput, reduceInput, reduceMask, exactFinal}) {
+            vkDestroyPipeline(device, pipeline, nullptr);
+        }
         vkDestroyPipeline(device, stampCopy, nullptr);
         vkDestroyPipeline(device, instrumentedY, nullptr);
         vkDestroyPipeline(device, sharedY, nullptr);
@@ -671,18 +747,23 @@ void Replay::initializeGraphics(const std::string& directory) {
         check(vkCreateSampler(device, &samplerInfo, nullptr, &nearestSampler), "vkCreateSampler stamp");
     }
 
-    VkDescriptorSetLayoutBinding binding{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                                        1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+    std::array<VkDescriptorSetLayoutBinding, 3> bindings{};
+    const uint32_t bindingsPerSet = exactReplay ? 3 : 1;
+    for (uint32_t i = 0; i < bindingsPerSet; ++i) {
+        bindings[i] = {i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                       1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+    }
     VkDescriptorSetLayoutCreateInfo setInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    setInfo.bindingCount = 1;
-    setInfo.pBindings = &binding;
+    setInfo.bindingCount = bindingsPerSet;
+    setInfo.pBindings = bindings.data();
     check(vkCreateDescriptorSetLayout(device, &setInfo, nullptr, &setLayout),
           "vkCreateDescriptorSetLayout");
+    const uint32_t setCount = exactReplay ? 8u : mode == Mode::Stamp ? 2u : 1u;
     VkDescriptorPoolSize descriptorSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                                        mode == Mode::Stamp ? 2u : 1u};
+                                        setCount * bindingsPerSet};
     VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     pool.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
-    pool.maxSets = descriptorSize.descriptorCount;
+    pool.maxSets = setCount;
     pool.poolSizeCount = 1;
     pool.pPoolSizes = &descriptorSize;
     check(vkCreateDescriptorPool(device, &pool, nullptr, &descriptors), "vkCreateDescriptorPool");
@@ -714,7 +795,7 @@ void Replay::initializeGraphics(const std::string& directory) {
     renderPass.subpassCount = 1;
     renderPass.pSubpasses = &subpass;
     check(vkCreateRenderPass(device, &renderPass, nullptr, &pass), "vkCreateRenderPass");
-    if (damageReplay) {
+    if (damageReplay || exactReplay) {
         description.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
         check(vkCreateRenderPass(device, &renderPass, nullptr, &loadPass), "vkCreateRenderPass load");
     }
@@ -737,6 +818,12 @@ void Replay::initializeGraphics(const std::string& directory) {
     };
     try {
         create("baseline", baseline);
+        if (exactReplay) {
+            create("copy-input", copyInput);
+            create("reduce-input", reduceInput);
+            create("reduce-mask", reduceMask);
+            create("exact-final", exactFinal);
+        }
         if (mode == Mode::Stamp) {
             create("stamp-copy", stampCopy);
         } else if (mode != Mode::Baseline) {
@@ -761,7 +848,11 @@ void Replay::initializeGraphics(const std::string& directory) {
 void Replay::initialize(const Options& opts) {
     pilot = opts.pilot;
     damageReplay = opts.damage;
-    loadScratch = opts.loadScratch || opts.damage;
+    exactReplay = opts.exact;
+    exactStamp = opts.exactStamp;
+    exactOrderSeed = opts.exactOrderSeed;
+    recordCost = opts.recordCost;
+    loadScratch = opts.loadScratch || opts.damage || opts.exact;
     requireShared = opts.requireShared;
     measureShared = opts.measureShared;
     initializeDevice(opts);
@@ -876,7 +967,8 @@ void Replay::prepare(Target& target, const Case& test) {
     createImage(target.source, test.source,
                 VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
     createImage(target.color, test.output,
-                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                        (exactReplay ? VK_IMAGE_USAGE_SAMPLED_BIT : 0));
     if (mode == Mode::Stamp && stampRegions(test).seed.extent.width) {
         auto usage = VkImageUsageFlags(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
         if (loadScratch) {
@@ -951,6 +1043,218 @@ void Replay::prepare(Target& target, const Case& test) {
     upload(target, test, VK_IMAGE_LAYOUT_UNDEFINED);
 }
 
+VkExtent2D comparisonExtent(const Case& test) {
+    return {std::min(test.source.width, test.logicalInput.width + 2),
+            std::min(test.source.height, test.logicalInput.height + 2)};
+}
+
+VkExtent2D reduceExtent(VkExtent2D input) {
+    return {(input.width + 3) / 4, (input.height + 3) / 4};
+}
+
+unsigned lastMaskIndex(VkExtent2D input) {
+    unsigned result = 0;
+    for (auto extent = reduceExtent(input); extent.width > 1 || extent.height > 1;
+         extent = reduceExtent(extent)) {
+        result ^= 1;
+    }
+    return result;
+}
+
+VkDescriptorSet Replay::imageSet(std::initializer_list<VkDescriptorImageInfo> images) {
+    VkDescriptorSetAllocateInfo setInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    setInfo.descriptorPool = descriptors;
+    setInfo.descriptorSetCount = 1;
+    setInfo.pSetLayouts = &setLayout;
+    VkDescriptorSet set{};
+    check(vkAllocateDescriptorSets(device, &setInfo, &set), "vkAllocateDescriptorSets exact");
+    std::array<VkWriteDescriptorSet, 3> writes{};
+    for (size_t i = 0; i < images.size(); ++i) {
+        auto& write = writes[i];
+        write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        write.dstSet = set;
+        write.dstBinding = i;
+        write.descriptorCount = 1;
+        write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        write.pImageInfo = images.begin() + i;
+    }
+    vkUpdateDescriptorSets(device, images.size(), writes.data(), 0, nullptr);
+    return set;
+}
+
+VkFramebuffer Replay::framebuffer(const Image& image, VkExtent2D size) {
+    VkFramebufferCreateInfo info{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+    info.renderPass = pass;
+    info.attachmentCount = 1;
+    info.pAttachments = &image.view;
+    info.width = size.width;
+    info.height = size.height;
+    info.layers = 1;
+    VkFramebuffer result{};
+    check(vkCreateFramebuffer(device, &info, nullptr, &result), "vkCreateFramebuffer exact");
+    return result;
+}
+
+void Replay::prepareExact(Target& target, const Case& test) {
+    target.exact = std::make_unique<ExactResources>();
+    auto& exact = *target.exact;
+    constexpr auto readWriteImage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    constexpr auto shaderLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    createImage(exact.priorInput, test.source,
+                VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+    createImage(exact.priorLag, test.output, readWriteImage);
+    exact.priorLagFramebuffer = framebuffer(exact.priorLag, test.output);
+    for (unsigned i = 0; i < 2; ++i) {
+        const auto divisor = 2u << i;
+        const auto extent = VkExtent2D{std::max(1u, test.source.width / divisor),
+                                       std::max(1u, test.source.height / divisor)};
+        exact.maskBackings[i] = extent;
+        createImage(exact.masks[i], extent, readWriteImage | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                    VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+        exact.maskFramebuffers[i] = framebuffer(exact.masks[i], extent);
+    }
+    const auto nearest = [&](const Image& image) {
+        return VkDescriptorImageInfo{nearestSampler, image.view, shaderLayout};
+    };
+    exact.copy = imageSet({nearest(exact.priorInput)});
+    exact.compare = imageSet({nearest(target.source), nearest(target.color)});
+    for (unsigned i = 0; i < 2; ++i) {
+        exact.reduce[i] = imageSet({nearest(exact.masks[i])});
+        exact.finish[i] = imageSet({{sampler, target.source.view, shaderLayout},
+                                   nearest(exact.priorLag), nearest(exact.masks[i])});
+    }
+
+    // Seed the older input and lag. The current input upload and all seed commands are outside
+    // the measured interval. In the production layout the older input initially lives in node 1.
+    std::swap(target.source, exact.priorInput);
+    upload(target, test, VK_IMAGE_LAYOUT_UNDEFINED);
+    std::swap(target.source, exact.priorInput);
+
+    begin(target.command);
+    imageBarrier(target.command, exact.priorLag.image, VK_IMAGE_LAYOUT_UNDEFINED,
+                 VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                 VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0,
+                 VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+    for (const auto& mask : exact.masks) {
+        constexpr auto transferLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        imageBarrier(target.command, mask.image, VK_IMAGE_LAYOUT_UNDEFINED, transferLayout,
+                     VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                     0, VK_ACCESS_TRANSFER_WRITE_BIT);
+        const VkClearColorValue color{};
+        const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdClearColorImage(target.command, mask.image, transferLayout, &color, 1, &range);
+        imageBarrier(target.command, mask.image, transferLayout, shaderLayout,
+                     VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                     VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+    }
+    check(vkEndCommandBuffer(target.command), "vkEndCommandBuffer initialize exact targets");
+    submit(target.command);
+    std::swap(target.color, exact.priorLag);
+    std::swap(target.framebuffer, exact.priorLagFramebuffer);
+    render(target, test, baseline, false);
+    std::swap(target.color, exact.priorLag);
+    std::swap(target.framebuffer, exact.priorLagFramebuffer);
+    begin(target.command);
+    imageBarrier(target.command, exact.priorLag.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                 shaderLayout, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                 VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                 VK_ACCESS_SHADER_READ_BIT);
+    check(vkEndCommandBuffer(target.command), "vkEndCommandBuffer seed prior lag");
+    submit(target.command);
+}
+
+void Replay::recordExact(VkCommandBuffer command, const Target& target, const Case& test) {
+    const auto& exact = *target.exact;
+    constexpr auto shaderLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    constexpr auto attachmentLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    constexpr auto sampleStage = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+    constexpr auto writeStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+
+    const auto shaderRead = [&](const Image& image) {
+        imageBarrier(command, image.image, attachmentLayout, shaderLayout, writeStage, sampleStage,
+                     VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+    };
+    const auto colorWrite = [&](const Image& image) {
+        imageBarrier(command, image.image, shaderLayout, attachmentLayout, sampleStage, writeStage,
+                     VK_ACCESS_SHADER_READ_BIT,
+                     VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT);
+    };
+    const auto openPass = [&](VkRenderPass renderPass, VkFramebuffer framebuffer,
+                              VkExtent2D renderSize) {
+        const VkClearValue clear{};
+        VkRenderPassBeginInfo info{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+        info.renderPass = renderPass;
+        info.framebuffer = framebuffer;
+        info.renderArea = {{0, 0}, renderSize};
+        info.clearValueCount = renderPass == pass ? 1 : 0;
+        info.pClearValues = &clear;
+        vkCmdBeginRenderPass(command, &info, VK_SUBPASS_CONTENTS_INLINE);
+    };
+    VkPipeline boundPipeline{};
+    const auto draw = [&](VkRect2D scissor, VkPipeline pipeline, VkDescriptorSet descriptor,
+                          const void* push, uint32_t pushSize) {
+        vkCmdSetScissor(command, 0, 1, &scissor);
+        if (boundPipeline != pipeline) {
+            vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+            boundPipeline = pipeline;
+        }
+        vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout,
+                                0, 1, &descriptor, 0, nullptr);
+        if (pushSize) {
+            vkCmdPushConstants(command, pipelineLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                               pushSize, push);
+        }
+        vkCmdDraw(command, 3, 1, 0, 0);
+    };
+
+    const VkExtent2D compared = comparisonExtent(test);
+    openPass(loadPass, target.framebuffer, test.output);
+    draw({{0, 0}, compared}, copyInput, exact.copy, nullptr, 0);
+    vkCmdEndRenderPass(command);
+    shaderRead(target.color);
+
+    unsigned index = 0;
+    auto inputSize = compared;
+    auto nextSize = reduceExtent(inputSize);
+    bool first = true;
+    for (;;) {
+        colorWrite(exact.masks[index]);
+        openPass(loadPass, exact.maskFramebuffers[index], exact.maskBackings[index]);
+        draw({{0, 0}, nextSize}, first ? reduceInput : reduceMask,
+             first ? exact.compare : exact.reduce[index ^ 1], &inputSize, sizeof(inputSize));
+        vkCmdEndRenderPass(command);
+        shaderRead(exact.masks[index]);
+        if (nextSize.width == 1 && nextSize.height == 1) {
+            break;
+        }
+        first = false;
+        index ^= 1;
+        inputSize = nextSize;
+        nextSize = reduceExtent(inputSize);
+    }
+
+    const auto stamp = exactStamp ? stampRegions(test) : StampRegions{};
+    const bool useStamp = stamp.seed.extent.width && stamp.seed.extent.height;
+    if (useStamp) {
+        imageBarrier(command, target.scratch.image, shaderLayout, attachmentLayout,
+                     sampleStage, writeStage, VK_ACCESS_SHADER_READ_BIT,
+                     VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT);
+        openPass(scratchPass, target.scratchFramebuffer, test.output);
+        draw(stamp.seed, baseline, target.descriptor, &test.geometry, sizeof(test.geometry));
+        vkCmdEndRenderPass(command);
+        shaderRead(target.scratch);
+    }
+
+    colorWrite(target.color);
+    openPass(pass, target.framebuffer, test.output);
+    if (useStamp) {
+        draw(stamp.tail, stampCopy, target.scratchDescriptor, stamp.edge.data(), sizeof(stamp.edge));
+    }
+    draw(useStamp ? stamp.interior : test.draw, exactFinal, exact.finish[index], &test.geometry,
+         sizeof(test.geometry));
+    vkCmdEndRenderPass(command);
+}
+
 void Replay::upload(const Target& target, const Case& test, VkImageLayout oldLayout,
                     const std::vector<uint8_t>* sourceOverride) {
     const auto generated = sourceOverride ? std::vector<uint8_t>{} : sourcePixels(test);
@@ -983,9 +1287,19 @@ void Replay::upload(const Target& target, const Case& test, VkImageLayout oldLay
     submit(target.command);
 }
 
+double threadCpuMicroseconds() {
+    timespec now{};
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &now) != 0) {
+        throw std::runtime_error("CLOCK_THREAD_CPUTIME_ID unavailable");
+    }
+    return double(now.tv_sec) * 1'000'000.0 + double(now.tv_nsec) / 1000.0;
+}
+
 Sample Replay::render(const Target& target, const Case& test, VkPipeline chosen, bool timed,
                       const StampRegions* stamp, const VkRect2D* damage) {
-    const auto beginCpu = std::clock();
+    const bool recordOnly = recordCost && timed;
+    const auto beginCpu = recordOnly ? std::clock_t{} : std::clock();
+    const auto beginRecord = recordOnly ? threadCpuMicroseconds() : 0;
     const auto command = target.command;
     begin(command);
     imageBarrier(command, target.color.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
@@ -994,8 +1308,9 @@ Sample Replay::render(const Target& target, const Case& test, VkPipeline chosen,
                  VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
                  VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
                  VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
-                         (damage ? VK_ACCESS_COLOR_ATTACHMENT_READ_BIT : 0));
-    if (timed && queryPool) {
+                         ((damage || (chosen == exactFinal && exactReplay)) ?
+                                  VK_ACCESS_COLOR_ATTACHMENT_READ_BIT : 0));
+    if (timed && !recordOnly && queryPool) {
         vkCmdResetQueryPool(command, queryPool, 0, 2);
         vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, queryPool, 0);
     }
@@ -1015,65 +1330,72 @@ Sample Replay::render(const Target& target, const Case& test, VkPipeline chosen,
     const VkViewport viewport{0, 0, float(test.output.width), float(test.output.height), 0, 1};
     vkCmdSetViewport(command, 0, 1, &viewport);
     VkRenderPassBeginInfo info{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
-    if (stamp) {
-        VkAccessFlags scratchAccess = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-        if (loadScratch) {
-            scratchAccess |= VK_ACCESS_COLOR_ATTACHMENT_READ_BIT;
-        }
-        imageBarrier(command, target.scratch.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                     VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                     VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_SHADER_READ_BIT,
-                     scratchAccess);
-        info.renderPass = scratchPass;
-        info.framebuffer = target.scratchFramebuffer;
-        info.renderArea = loadScratch ? VkRect2D{{0, 0}, test.output} : stamp->seed;
-        vkCmdBeginRenderPass(command, &info, VK_SUBPASS_CONTENTS_INLINE);
-        draw(baseline, target.descriptor, stamp->seed, sizeof(test.geometry), &test.geometry);
-        vkCmdEndRenderPass(command);
-        imageBarrier(command, target.scratch.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                     VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                     VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
-    }
-
-    const VkClearValue clear{};
-    info.renderPass = damage ? loadPass : pass;
-    info.framebuffer = target.framebuffer;
-    info.renderArea = {{0, 0}, test.output};
-    info.clearValueCount = damage ? 0 : 1;
-    info.pClearValues = &clear;
-    vkCmdBeginRenderPass(command, &info, VK_SUBPASS_CONTENTS_INLINE);
-
-    const auto blur = [&](VkPipeline pipeline, const VkRect2D& scissor) {
-        draw(pipeline, target.descriptor, scissor, sizeof(test.geometry), &test.geometry);
-    };
-    if (stamp) {
-        draw(stampCopy, target.scratchDescriptor, stamp->tail, sizeof(stamp->edge), stamp->edge.data());
-        blur(baseline, stamp->interior);
-    } else if (pilot || chosen == baseline) {
-        blur(chosen, damage ? *damage : test.draw);
+    if (chosen == exactFinal && exactReplay) {
+        recordExact(command, target, test);
     } else {
-        const auto split = tailStart(test);
-        auto head = test.draw;
-        auto tail = test.draw;
-        if (test.geometry.axis) {
-            head.extent.height = split - head.offset.y;
-            tail.offset.y = split;
-            tail.extent.height -= head.extent.height;
-            chosen = chosen == instrumented ? instrumentedY : sharedY;
-        } else {
-            head.extent.width = split - head.offset.x;
-            tail.offset.x = split;
-            tail.extent.width -= head.extent.width;
+        if (stamp) {
+            VkAccessFlags scratchAccess = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+            if (loadScratch) {
+                scratchAccess |= VK_ACCESS_COLOR_ATTACHMENT_READ_BIT;
+            }
+            imageBarrier(command, target.scratch.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                         VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_SHADER_READ_BIT,
+                         scratchAccess);
+            info.renderPass = scratchPass;
+            info.framebuffer = target.scratchFramebuffer;
+            info.renderArea = loadScratch ? VkRect2D{{0, 0}, test.output} : stamp->seed;
+            vkCmdBeginRenderPass(command, &info, VK_SUBPASS_CONTENTS_INLINE);
+            draw(baseline, target.descriptor, stamp->seed, sizeof(test.geometry), &test.geometry);
+            vkCmdEndRenderPass(command);
+            imageBarrier(command, target.scratch.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                         VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
         }
-        blur(baseline, head);
-        blur(chosen, tail);
+
+        const VkClearValue clear{};
+        info.renderPass = damage ? loadPass : pass;
+        info.framebuffer = target.framebuffer;
+        info.renderArea = {{0, 0}, test.output};
+        info.clearValueCount = damage ? 0 : 1;
+        info.pClearValues = &clear;
+        vkCmdBeginRenderPass(command, &info, VK_SUBPASS_CONTENTS_INLINE);
+
+        const auto blur = [&](VkPipeline pipeline, const VkRect2D& scissor) {
+            draw(pipeline, target.descriptor, scissor, sizeof(test.geometry), &test.geometry);
+        };
+        if (stamp) {
+            draw(stampCopy, target.scratchDescriptor, stamp->tail, sizeof(stamp->edge), stamp->edge.data());
+            blur(baseline, stamp->interior);
+        } else if (pilot || chosen == baseline) {
+            blur(chosen, damage ? *damage : test.draw);
+        } else {
+            const auto split = tailStart(test);
+            auto head = test.draw;
+            auto tail = test.draw;
+            if (test.geometry.axis) {
+                head.extent.height = split - head.offset.y;
+                tail.offset.y = split;
+                tail.extent.height -= head.extent.height;
+                chosen = chosen == instrumented ? instrumentedY : sharedY;
+            } else {
+                head.extent.width = split - head.offset.x;
+                tail.offset.x = split;
+                tail.extent.width -= head.extent.width;
+            }
+            blur(baseline, head);
+            blur(chosen, tail);
+        }
+        vkCmdEndRenderPass(command);
     }
-    vkCmdEndRenderPass(command);
-    if (timed && queryPool) {
+    if (timed && !recordOnly && queryPool) {
         vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queryPool, 1);
     }
     check(vkEndCommandBuffer(command), "vkEndCommandBuffer draw");
+    if (recordOnly) {
+        return {0, 0, 0, threadCpuMicroseconds() - beginRecord};
+    }
     const auto beginSubmit = std::chrono::steady_clock::now();
     submit(command);
     const auto elapsed = std::chrono::steady_clock::now() - beginSubmit;
@@ -1081,7 +1403,7 @@ Sample Replay::render(const Target& target, const Case& test, VkPipeline chosen,
     const auto processUs = beginCpu == std::clock_t(-1) || endCpu == std::clock_t(-1) ? -1.0 :
             (double(endCpu) - double(beginCpu)) * 1'000'000.0 / CLOCKS_PER_SEC;
     Sample result{std::chrono::duration<double, std::micro>(elapsed).count(), processUs, -1.0};
-    if (timed && queryPool) {
+    if (timed && !recordOnly && queryPool) {
         uint64_t ticks[2]{};
         check(vkGetQueryPoolResults(device, queryPool, 0, 2, sizeof(ticks), ticks,
                                     sizeof(ticks[0]), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT),
@@ -1094,20 +1416,22 @@ Sample Replay::render(const Target& target, const Case& test, VkPipeline chosen,
     return result;
 }
 
-std::vector<uint8_t> Replay::read(const Target& target, const Case& test) {
+std::vector<uint8_t> Replay::read(const Target& target, const Case& test, const Image* mask) {
+    const auto& image = mask ? *mask : target.color;
+    const auto layout = mask ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL :
+                               VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    const auto stage = mask ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT :
+                              VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    const auto access = mask ? VK_ACCESS_SHADER_READ_BIT : VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
     const auto command = target.command;
     begin(command);
-    imageBarrier(command, target.color.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                 VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-                 VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-                 VK_ACCESS_TRANSFER_READ_BIT);
-    const auto copy = fullCopy(test.output);
-    vkCmdCopyImageToBuffer(command, target.color.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+    imageBarrier(command, image.image, layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, stage,
+                 VK_PIPELINE_STAGE_TRANSFER_BIT, access, VK_ACCESS_TRANSFER_READ_BIT);
+    const auto copy = fullCopy(mask ? VkExtent2D{1, 1} : test.output);
+    vkCmdCopyImageToBuffer(command, image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                            target.staging.buffer, 1, &copy);
-    imageBarrier(command, target.color.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                 VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                 VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_TRANSFER_READ_BIT,
-                 VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+    imageBarrier(command, image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, layout,
+                 VK_PIPELINE_STAGE_TRANSFER_BIT, stage, VK_ACCESS_TRANSFER_READ_BIT, access);
     VkBufferMemoryBarrier barrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
     barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
@@ -1119,7 +1443,7 @@ std::vector<uint8_t> Replay::read(const Target& target, const Case& test) {
                          0, 0, nullptr, 1, &barrier, 0, nullptr);
     check(vkEndCommandBuffer(command), "vkEndCommandBuffer readback");
     submit(command);
-    std::vector<uint8_t> bytes(test.byteCount());
+    std::vector<uint8_t> bytes(mask ? 4 : test.byteCount());
     void* mapping = nullptr;
     const VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, nullptr,
                                     target.staging.memory, 0, VK_WHOLE_SIZE};
@@ -1554,6 +1878,178 @@ std::vector<Case> cases() {
     }
     return tests;
 }
+bool Replay::runExact(const Case& test, VkRect2D edit, bool alphaOnly, ExactHistory history,
+                      bool injectFault, unsigned samples, std::ostream* csv) {
+    Target target(*this);
+    const auto compared = comparisonExtent(test);
+    const auto stamp = stampRegions(test);
+    const auto* stampDraw = history != ExactHistory::Ineligible && area(stamp.seed) ?
+            &stamp : nullptr;
+    const bool canCompare = history == ExactHistory::Comparable && test.geometry.radius > 0 &&
+            (!exactStamp || stampDraw) && compared.width <= test.output.width &&
+            compared.height <= test.output.height;
+    prepare(target, test);
+    if (canCompare) prepareExact(target, test);
+
+    auto after = sourcePixels(test);
+    const bool changed = area(edit) != 0;
+    for (uint32_t y = 0; y < edit.extent.height; ++y) {
+        for (uint32_t x = 0; x < edit.extent.width; ++x) {
+            const auto index = (size_t(y + edit.offset.y) * test.source.width + x + edit.offset.x) * 4;
+            for (unsigned channel = alphaOnly ? 3 : 0; channel < (alphaOnly ? 4 : 3); ++channel) {
+                after[index + channel] ^= 0xff;
+            }
+        }
+    }
+    // Replace the pixels without a new texture identity or other source metadata.
+    constexpr auto shaderLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    upload(target, test, shaderLayout, &after);
+    if (injectFault && canCompare) {
+        const VkDescriptorImageInfo stale{nearestSampler, target.exact->priorInput.view, shaderLayout};
+        VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        write.dstSet = target.exact->compare;
+        write.descriptorCount = 1;
+        write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        write.pImageInfo = &stale;
+        vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
+    }
+    const auto draw = [&](unsigned mode, bool timed) {
+        if (mode == 2 && canCompare) return render(target, test, exactFinal, timed);
+        const bool mayUseStamp = mode == 1 || (mode == 2 && history == ExactHistory::NewGeometry);
+        return render(target, test, baseline, timed, mayUseStamp ? stampDraw : nullptr);
+    };
+    draw(0, false);
+    const auto reference = read(target, test);
+    draw(1, false);
+    const auto sharing = read(target, test);
+    draw(2, false);
+    const auto candidate = read(target, test);
+    const int mismatch = canCompare ?
+            255 - int(read(target, test, &target.exact->masks[lastMaskIndex(compared)])[0]) : -1;
+    size_t stampDifferences = 0;
+    size_t candidateDifferences = 0;
+    for (size_t i = 0; i < reference.size(); ++i) {
+        stampDifferences += reference[i] != sharing[i];
+        candidateDifferences += reference[i] != candidate[i];
+    }
+    const bool passed = !stampDifferences && !candidateDifferences &&
+            (mismatch == -1 || mismatch == (changed ? 255 : 0));
+    const char* selection = mismatch == -1 ?
+            (stampDraw && history == ExactHistory::NewGeometry ? "stamp-only" : "baseline-fallback") :
+            (mismatch ? "recompute" : "reuse");
+    std::cout << test.label << " output=" << test.output.width << 'x' << test.output.height
+              << " compared_input=" << compared.width << 'x' << compared.height
+              << " changed_source_texels=" << area(edit)
+              << " compared_rgba8_bytes=" << 2 * reference.size()
+              << " stamp_differing_bytes=" << stampDifferences
+              << " candidate_differing_bytes=" << candidateDifferences
+              << " mask=" << mismatch << " mode=" << selection
+              << " result=" << (passed ? "PASS" : "FAIL") << '\n';
+    if (!passed || !samples || !test.timing) return passed;
+
+    const char* modes[] = {"baseline", "stamp", "exact"};
+    std::array<std::array<unsigned, 3>, 6> orders{{
+            {{0, 1, 2}}, {{0, 2, 1}}, {{1, 0, 2}}, {{1, 2, 0}}, {{2, 0, 1}}, {{2, 1, 0}},
+    }};
+    std::mt19937 rng(exactOrderSeed);
+    std::array<std::vector<double>, 3> host, process, timestamps, recording;
+    for (int pair = -6; pair < int(samples); ++pair) {
+        const auto withinBlock = (pair + 6) % orders.size();
+        if (!withinBlock) std::shuffle(orders.begin(), orders.end(), rng);
+        unsigned position = 0;
+        for (unsigned mode : orders[withinBlock]) {
+            const auto sample = draw(mode, true);
+            if (pair >= 0) {
+                host[mode].push_back(sample.hostMicroseconds);
+                process[mode].push_back(sample.processMicroseconds);
+                timestamps[mode].push_back(sample.gpuMicroseconds);
+                recording[mode].push_back(sample.recordMicroseconds);
+                if (csv) {
+                    *csv << test.label << ',' << pair << ',' << position << ',' << modes[mode] << ',';
+                    if (recordCost) {
+                        *csv << sample.recordMicroseconds;
+                    } else {
+                        *csv << sample.hostMicroseconds << ',' << sample.processMicroseconds << ',';
+                        if (timestampBits) *csv << sample.gpuMicroseconds;
+                    }
+                    *csv << '\n';
+                }
+            }
+            ++position;
+        }
+    }
+    for (unsigned mode = 0; mode < 3; ++mode) {
+        std::cout << test.label << " timing=" << modes[mode] << " samples=" << samples;
+        if (recordCost) {
+            stats("thread_cpu_record_only_us", recording[mode]);
+            std::cout << '\n';
+            continue;
+        }
+        stats("host_submit_to_fence_us", host[mode]);
+        stats("process_cpu_record_to_fence_us", process[mode]);
+        stats(properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU ? "software_device_timestamp_us" :
+              "gpu_timestamp_us", timestamps[mode]);
+        std::cout << '\n';
+    }
+    return passed;
+}
+
+unsigned runExactMatrix(Replay& replay, const Options& options, const std::vector<Case>& matrix,
+                        std::ostream* csv) {
+    unsigned count = 0;
+    unsigned failed = 0;
+    const auto run = [&](size_t geometry, const char* label, VkRect2D edit = {},
+                         bool alphaOnly = false,
+                         Replay::ExactHistory history = Replay::ExactHistory::Comparable) {
+        auto test = matrix[geometry];
+        test.label += "-";
+        test.label += label;
+        ++count;
+        failed += !replay.runExact(test, edit, alphaOnly, history, options.exactNegative,
+                                   options.samples, csv);
+    };
+    if (options.exactSmallOnly) {
+        const auto step = matrix[3].geometry.radius;
+        const auto small = setupCase("240x512-small-padded", {64, 64}, {128, 128},
+                                     step, 0, 1, true, {}, {30, 64});
+        const auto smaller = setupCase("180x420-small-padded", {52, 52}, {105, 105},
+                                       step, 0, 1, true, {}, {20, 52});
+        for (auto test : {small, smaller}) {
+            const VkRect2D edit{{0, 0}, test.logicalInput};
+            const auto label = test.label;
+            test.label = label + "-held";
+            failed += !replay.runExact(test, {}, false, Replay::ExactHistory::Comparable,
+                                       false, options.samples, csv);
+            test.label = label + "-changed";
+            failed += !replay.runExact(test, edit, false, Replay::ExactHistory::Comparable,
+                                       false, options.samples, csv);
+        }
+        std::cout << "cases=4 failed=" << failed << '\n';
+        return failed;
+    }
+    run(3, "held-app");
+    run(4, "held-wallpaper-crop");
+    run(3, "mutating-app", {{0, 0}, {135, 300}});
+    run(0, "right-edge-edit", {{167, 87}, {1, 23}});
+    run(1, "bottom-edge-edit", {{61, 167}, {29, 1}});
+    if (!options.exactNegative) {
+        run(5, "odd-trailing-texel", {{191, 71}, {1, 1}});
+        run(4, "alpha-only", {{138, 103}, {1, 1}}, true);
+        run(2, "dense-no-stamp-unchanged");
+        run(2, "dense-no-stamp-changed", {{0, 0}, {374, 374}});
+        run(3, "guard-texel", {{135, 299}, {1, 1}}, true);
+        run(3, "new-geometry-stamp-only", {}, false, Replay::ExactHistory::NewGeometry);
+        run(3, "policy-ineligible-fallback", {}, false, Replay::ExactHistory::Ineligible);
+        run(6, "radius-zero-fallback");
+        run(8, "one-source-texel");
+        run(9, "first-source-texel", {{2, 3}, {1, 1}});
+        run(10, "small-target-fallback");
+        run(11, "small-target-fallback");
+    }
+    std::cout << "cases=" << count << " failed=" << failed << '\n';
+    return failed;
+}
+
 unsigned runDamageMatrix(Replay& replay, const Options& options, const std::vector<Case>& matrix,
                          std::ostream* csv) {
     unsigned count = 0, failed = 0;
@@ -1600,12 +2096,18 @@ int main(int argc, char** argv) {
             if (!csv) {
                 throw std::runtime_error("Cannot open " + opts.csv);
             }
-            csv << std::fixed << std::setprecision(4)
-                << "case,pair,order,variant,host_submit_to_fence_us,process_cpu_record_to_fence_us,device_timestamp_us\n";
+            csv << std::fixed << std::setprecision(4) << "case,pair,order,variant,";
+            if (opts.recordCost) {
+                csv << "thread_cpu_record_only_us\n";
+            } else {
+                csv << "host_submit_to_fence_us,process_cpu_record_to_fence_us,device_timestamp_us\n";
+            }
         }
         unsigned failed = 0;
         const auto matrix = cases();
-        if (opts.damage) {
+        if (opts.exact) {
+            failed = runExactMatrix(replay, opts, matrix, csv.is_open() ? &csv : nullptr);
+        } else if (opts.damage) {
             failed = runDamageMatrix(replay, opts, matrix, csv.is_open() ? &csv : nullptr);
         } else {
             for (const auto& test : matrix) {

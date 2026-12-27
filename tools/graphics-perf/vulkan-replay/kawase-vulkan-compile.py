@@ -121,7 +121,9 @@ def check_opcodes(code, filename):
         if opcodes.count(95) != 1:
             raise ValueError("expected one texel fetch for the stamp copy")
         expected = (0, 0)
-    elif filename.startswith("baseline"):
+    elif filename in {"copy-input.frag.spv", "reduce-input.frag.spv", "reduce-mask.frag.spv"}:
+        expected = (0, 0)
+    elif filename.startswith(("baseline", "exact-final")):
         expected = (8, 0)
     elif "-tail-" in filename:
         expected = (4, 4)
@@ -135,6 +137,17 @@ def check_opcodes(code, filename):
 
 def compile_all(source, destination):
     baseline = substitute(source, b"#version 450", b"#version 450\n#define BASELINE")
+    exact = substitute(baseline, b"layout(binding = 0) uniform sampler2D sourceImage;",
+                       b"layout(binding = 0) uniform sampler2D sourceImage;\n"
+                       b"layout(binding = 1) uniform sampler2D previousLag;\n"
+                       b"layout(binding = 2) uniform sampler2D comparison;")
+    exact = substitute(exact, b"    vec2 xy = gl_FragCoord.xy;",
+                       b"    ivec2 pixel = ivec2(gl_FragCoord.xy);\n"
+                       b"    if (texelFetch(comparison, ivec2(0), 0).r == 1.0) {\n"
+                       b"        outColor = texelFetch(previousLag, pixel, 0);\n"
+                       b"        return;\n"
+                       b"    }\n"
+                       b"    vec2 xy = gl_FragCoord.xy;")
     core = substitute(
         source, b"#extension GL_EXT_shader_quad_control : require\nlayout(full_quads) in;\n", b"")
     def tagged(text):
@@ -163,7 +176,10 @@ def compile_all(source, destination):
             for axis, direction in enumerate(("x", "y"))
             for tag in (False, True)
         )
-        for filename, glsl, kind in shaders + tails:
+        exact_shaders = (("exact-final.frag.spv", exact, 1),) + tuple(
+            (name + ".spv", pathlib.Path(__file__).with_name(name).read_bytes(), 1)
+            for name in ("copy-input.frag", "reduce-input.frag", "reduce-mask.frag"))
+        for filename, glsl, kind in shaders + tails + exact_shaders:
             result = compile_shader(compiler, glsl, len(glsl), kind, filename.encode(), b"main", options)
             if not result:
                 raise RuntimeError(f"shaderc returned no result for {filename}")
