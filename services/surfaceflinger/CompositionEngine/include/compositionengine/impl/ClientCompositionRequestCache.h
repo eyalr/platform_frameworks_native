@@ -54,6 +54,8 @@ private:
         std::vector<LayerFE::LayerSettings> layerSettings;
         ClientCompositionRequest(const renderengine::DisplaySettings& _display,
                                  const std::vector<LayerFE::LayerSettings>& _layerSettings);
+        void update(const renderengine::DisplaySettings& display,
+                    const std::vector<LayerFE::LayerSettings>& layerSettings);
         bool equals(const renderengine::DisplaySettings& _display,
                     const std::vector<LayerFE::LayerSettings>& _layerSettings) const;
     };

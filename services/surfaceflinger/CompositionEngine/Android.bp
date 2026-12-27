@@ -147,6 +147,7 @@ cc_test {
         "tests/planner/PlannerTest.cpp",
         "tests/planner/PredictorTest.cpp",
         "tests/planner/TexturePoolTest.cpp",
+        "tests/ClientCompositionRequestCacheTest.cpp",
         "tests/CompositionEngineTest.cpp",
         "tests/DisplayColorProfileTest.cpp",
         "tests/DisplayTest.cpp",
