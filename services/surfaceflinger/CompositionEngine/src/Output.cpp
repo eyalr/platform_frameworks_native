@@ -38,6 +38,7 @@
 
 #include <com_android_graphics_libgui_flags.h>
 
+#include <algorithm>
 #include <optional>
 #include <thread>
 
@@ -1025,8 +1026,12 @@ compositionengine::OutputLayer* Output::findLayerRequestingBackgroundComposition
         if (compState->isOpaque) {
             continue;
         }
-        if (compState->backgroundBlurRadius.get() > 0 || compState->blurRegions.size() > 0 ||
-            compState->isTextureSamplingBehind) {
+        // Match the blur settings sent to RenderEngine. Blur regions with a zero radius
+        // do not draw. A post-process effect can still sample behind a layer with blur disabled.
+        const bool requestsBlur = compState->backgroundBlurRadius.get() > 0 ||
+                std::any_of(compState->blurRegions.begin(), compState->blurRegions.end(),
+                            [](const BlurRegion& region) { return region.blurRadius > 0; });
+        if (compState->isTextureSamplingBehind || (requestsBlur && !layer->getState().ignoreBlur)) {
             layerRequestingBgComposition = layer;
         }
     }
