@@ -1515,12 +1515,10 @@ base::expected<base::unique_fd, status_t> Output::composeSurfaces(
                                            std::move(fd))
                                .get();
     if (!fenceResult.has_value()) {
+        if (mClientCompositionRequestCache) {
+            mClientCompositionRequestCache->remove(tex->getBuffer()->getId());
+        }
         return base::unexpected(fenceResult.error());
-    }
-
-    if (mClientCompositionRequestCache && fenceStatus(fenceResult) != NO_ERROR) {
-        // If rendering was not successful, remove the request from the cache.
-        mClientCompositionRequestCache->remove(tex->getBuffer()->getId());
     }
     const auto fence = std::move(fenceResult).value_or(Fence::NO_FENCE);
     if (isPowerHintSessionEnabled()) {
