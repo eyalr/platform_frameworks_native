@@ -82,6 +82,11 @@ public:
         return true;
     }
     virtual void clearPreallocatedBuffers(SkiaGpuContext*) {}
+    // Read the last async result without changing swap-chain state.
+    virtual sk_sp<SkImage> readPipelinedBlur(SkiaGpuContext*, const DisplaySettings&,
+                                            const LayerSwapChain&) const {
+        return nullptr;
+    }
     virtual bool swapChains(LayerSwapChain* /* swapChain */ = nullptr) { return false; }
     virtual void firstFrame(LayerSwapChain* /* swapChain */ = nullptr) {}
     virtual bool supportsPipelining() const { return false; }

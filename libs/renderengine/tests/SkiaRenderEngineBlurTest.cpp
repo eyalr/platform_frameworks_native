@@ -17,6 +17,7 @@
 #include <android-base/properties.h>
 #include <common/FlagManager.h>
 #include <gtest/gtest.h>
+#include <include/gpu/graphite/Context.h>
 #include <renderengine/ExternalTexture.h>
 #include <renderengine/impl/ExternalTexture.h>
 #include <ui/GraphicBuffer.h>
@@ -24,7 +25,9 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <iterator>
 #include <memory>
+#include <mutex>
 #include <vector>
 #include "../skia/SkiaRenderEngine.h"
 #include "../skia/filters/KawaseBlurDualFilterV2.h"
@@ -92,6 +95,8 @@ protected:
 
     bool isProtected() const { return mSkiaRE->isProtected(); }
 
+    bool unchangedBlurReuseEnabled() const { return mSkiaRE->mEnableUnchangedBlurReuse; }
+
     RenderEngine::SkiaBackend activeBackend() const {
         mRE->getRenderEngineTid();
         return mSkiaRE->getActiveContext()->getBackend_onlyUseForCriticalWorkarounds();
@@ -102,14 +107,37 @@ protected:
                                                            surfaceWidth, surfaceHeight);
     }
 
+    static void readSurface(skgpu::graphite::Context& context, const SkSurface& surface,
+                            std::vector<uint8_t>& pixels) {
+        std::unique_ptr<const SkImage::AsyncReadResult> result;
+        const auto info = surface.imageInfo();
+        context.asyncRescaleAndReadPixels(
+                &surface, info, info.bounds(), SkImage::RescaleGamma::kSrc,
+                SkImage::RescaleMode::kNearest,
+                [](void* ctx, std::unique_ptr<const SkImage::AsyncReadResult> readback) {
+                    *static_cast<std::unique_ptr<const SkImage::AsyncReadResult>*>(ctx) =
+                            std::move(readback);
+                },
+                &result);
+        ASSERT_TRUE(context.submit(skgpu::graphite::SyncToCpu::kYes));
+        ASSERT_TRUE(result);
+        const size_t rowBytes = info.minRowBytes();
+        const auto* data = static_cast<const uint8_t*>(result->data(0));
+        pixels.resize(rowBytes * info.height());
+        for (int y = 0; y < info.height(); ++y) {
+            std::memcpy(pixels.data() + y * rowBytes, data + y * result->rowBytes(0), rowBytes);
+        }
+    }
+
     void drawBlurFrameAndReadPixels(const DisplaySettings& display,
                                     const std::vector<LayerSettings>& layers, bool clip,
-                                    std::vector<uint8_t>& pixels) {
+                                    std::vector<uint8_t>& pixels, bool reuseUnchanged = false) {
         // The render fence can signal before asynchronous propagation has completed recording.
         // Drain the threaded work queue before changing the per-filter test switch.
         mRE->getRenderEngineTid();
         auto* filter = static_cast<KawaseBlurDualFilterV2*>(mSkiaRE->mBlurFilter.get());
         filter->mEnableIntermediateClipping = clip;
+        mSkiaRE->mEnableUnchangedBlurReuse = reuseUnchanged;
 
         auto result = mRE->drawLayers(display, layers, mBuffer, base::unique_fd()).get();
         ASSERT_TRUE(result.ok());
@@ -128,6 +156,44 @@ protected:
                         static_cast<const uint8_t*>(mapped) + y * strideBytes, rowBytes);
         }
         ASSERT_EQ(NO_ERROR, buffer->unlock());
+    }
+
+    void readLatestLag(const LayerSwapChain& chain, std::vector<uint8_t>& pixels) {
+        std::lock_guard lock(mSkiaRE->mRenderingMutex);
+        const int lag = 4 + (chain.mIdx + 1) % 2;
+        ASSERT_TRUE(chain.mUnprotectedTextures[lag]);
+        const auto surface =
+                chain.mUnprotectedTextures[lag]->getOrCreateSurface(chain.mCurrentOutputDataspace);
+        ASSERT_TRUE(surface);
+        ASSERT_NO_FATAL_FAILURE(
+                readSurface(*mSkiaRE->getActiveContext()->graphiteContext(), *surface, pixels));
+    }
+
+    static std::vector<LayerSettings> blurReplayLayers(size_t frame, uint32_t radius,
+                                                        float blurRight) {
+        const std::array colors{half3(1.0f, 0.0f, 0.0f), half3(0.0f, 1.0f, 0.0f),
+                                half3(0.0f, 0.0f, 1.0f), half3(0.0f, 0.0f, 0.0f)};
+        const float split = 47.0f + 13.0f * static_cast<float>(frame);
+        LayerSettings background{};
+        background.geometry.boundaries = FloatRect(0, 0, 128, 256);
+        background.source.solidColor = colors[frame % colors.size()];
+        background.alpha = 1.0f;
+
+        LayerSettings right = background;
+        right.geometry.boundaries = FloatRect(53, 0, 128, 256);
+        right.source.solidColor = colors[(frame + 1) % colors.size()];
+
+        LayerSettings bottom = background;
+        bottom.geometry.boundaries = FloatRect(0, split, 128, 256);
+        bottom.source.solidColor = colors[(frame + 2) % colors.size()];
+
+        LayerSettings blur{};
+        const float inset = static_cast<float>(frame % 3);
+        blur.geometry.boundaries = FloatRect(5 + inset, 7 + inset, blurRight - inset, 251 - inset);
+        blur.backgroundBlurRadius = radius;
+        blur.uniqueLayerId = 42;
+        blur.skipContentDraw = true;
+        return {background, right, bottom, blur};
     }
 
     std::unique_ptr<RenderEngine> mRE;
@@ -378,6 +444,130 @@ TEST_P(SkiaRenderEngineBlurTest, ClippedPipelineMatchesFullSurfaceWritesAcrossFr
         EXPECT_EQ(optimized->second->mIdx, replay % 2);
         EXPECT_FALSE(reference->second->mClipIntermediates);
         EXPECT_EQ(optimized->second->mClipIntermediates, replay != 0);
+    }
+}
+
+TEST_P(SkiaRenderEngineBlurTest, UnchangedWarmLagMatchesTheReferenceAcrossInvalidations) {
+    if (GetParam()->skiaBackend() != RenderEngine::SkiaBackend::Graphite) {
+        GTEST_SKIP() << "Unchanged lag reuse requires Graphite";
+    }
+    ASSERT_EQ(activeBackend(), RenderEngine::SkiaBackend::Graphite);
+    EXPECT_EQ(unchangedBlurReuseEnabled(),
+              base::GetBoolProperty("debug.renderengine.kawase2_reuse_unchanged", true));
+
+    using DimmingStage = aidl::android::hardware::graphics::composer3::DimmingStage;
+    struct Frame {
+        uint32_t radius;
+        int background;
+        bool hit;
+        bool offscreen = false;
+        bool multiBlur = false;
+        bool rotated = false;
+        bool dimmed = false;
+        bool buffered = false;
+    };
+    const Frame frames[] = {
+            {60, 0, false}, // Synchronous prime.
+            {60, 0, false}, // First warm submission.
+            {60, 0, true},
+            {60, 0, true},
+            {60, 1, false}, // The old background must still be displayed inside the blur.
+            {60, 1, true},  // Show the warm result for the changed background.
+            {12, 1, false}, // Fractional final blend.
+            {12, 1, true},
+            {2, 1, false}, // Small radius with composition offscreen.
+            {2, 1, true},
+            {2, 1, false, true}, // Offscreen pass skips tracking.
+            {2, 1, false},
+            {2, 1, true},
+            {60, 1, false, false, true}, // Additional blur uses swap-chain scratch.
+            {60, 1, false},
+            {60, 1, true},
+            {60, 1, false, false, false, true}, // Display orientation changes.
+            {60, 1, true, false, false, true},
+            {60, 1, false, false, false, true, true}, // Foreground controls scene white point.
+            {60, 1, true, false, false, true, true},
+            {60, 1, false, false, false, true, true, true}, // Buffered backdrop uses warm updates.
+            {60, 1, false, false, false, true, true, true},
+            {60, 1, false, false, false, true, true}, // Returning to solids needs a new proof.
+            {60, 1, true, false, false, true, true},
+    };
+
+    const auto inputBuffer = sp<GraphicBuffer>::make(
+            8u, 8u, HAL_PIXEL_FORMAT_RGBA_8888, 1u,
+            static_cast<uint64_t>(GRALLOC_USAGE_SW_WRITE_OFTEN | GRALLOC_USAGE_HW_TEXTURE),
+            "unchanged-blur-input");
+    ASSERT_EQ(NO_ERROR, inputBuffer->initCheck());
+    void* pixels = nullptr;
+    ASSERT_EQ(NO_ERROR, inputBuffer->lock(GRALLOC_USAGE_SW_WRITE_OFTEN, &pixels));
+    std::memset(pixels, 255, inputBuffer->getStride() * inputBuffer->getHeight() * 4u);
+    ASSERT_EQ(NO_ERROR, inputBuffer->unlock());
+    const auto inputTexture = std::make_shared<impl::ExternalTexture>(
+            inputBuffer, *mRE, impl::ExternalTexture::Usage::READABLE);
+
+    DisplaySettings reference;
+    reference.namePlusId = "reuse_reference";
+    reference.physicalDisplay = Rect(0, 0, 128, 256);
+    reference.clip = reference.physicalDisplay;
+    reference.outputDataspace = ui::Dataspace::SRGB;
+    reference.targetLuminanceNits = 200.f;
+    reference.dimmingStage = DimmingStage::GAMMA_OETF;
+    DisplaySettings test = reference;
+    test.namePlusId += "_candidate";
+    const BlurSwapChainKey testKey(test.namePlusId, std::nullopt, -1);
+    const BlurSwapChainKey referenceKey(reference.namePlusId, std::nullopt, -1);
+    std::vector<uint8_t> referencePixels, testPixels, priorPixels;
+
+    uint8_t priorSlot = 0;
+    for (size_t i = 0; i < std::size(frames); ++i) {
+        SCOPED_TRACE(i);
+        const auto& frame = frames[i];
+        auto layers = blurReplayLayers(frame.background, frame.radius, 75.0f);
+        if (frame.buffered) {
+            auto& input = layers.front().source.buffer;
+            input.buffer = inputTexture;
+            input.fence = Fence::NO_FENCE;
+            input.isOpaque = true;
+        }
+        LayerSettings foreground{};
+        foreground.geometry.boundaries = FloatRect(0, 0, 13, 13);
+        foreground.alpha = 1.f;
+        foreground.source.solidColor = i % 2 ? half3(1.f, 1.f, 1.f) : half3(0.f, 0.f, 1.f);
+        foreground.whitePointNits = frame.dimmed ? 70.f : -1.f;
+        layers.push_back(foreground);
+        if (frame.multiBlur) {
+            LayerSettings secondary{};
+            secondary.uniqueLayerId = 43;
+            secondary.geometry.boundaries = FloatRect(94, 12, 124, 42);
+            secondary.backgroundBlurRadius = 28;
+            secondary.skipContentDraw = true;
+            layers.push_back(secondary);
+        }
+        test.skipBlurTracking = reference.skipBlurTracking = frame.offscreen;
+        test.orientation = reference.orientation =
+                frame.rotated ? ui::Transform::ROT_180 : ui::Transform::ROT_0;
+        ASSERT_NO_FATAL_FAILURE(drawBlurFrameAndReadPixels(reference, layers, true, referencePixels));
+        ASSERT_NO_FATAL_FAILURE(drawBlurFrameAndReadPixels(test, layers, true, testPixels, true));
+        EXPECT_EQ(referencePixels, testPixels);
+        if (!priorPixels.empty() && frame.hit) {
+            EXPECT_NE(priorPixels, testPixels); // Foreground still changes on a hit.
+        }
+        priorPixels = testPixels;
+
+        const auto& chains = getActiveBlurSwapChains();
+        ASSERT_TRUE(chains.contains(testKey));
+        ASSERT_TRUE(chains.contains(referenceKey));
+        const auto& chain = *chains.at(testKey);
+        if (frame.hit) {
+            EXPECT_EQ(priorSlot, chain.mIdx);
+            ASSERT_NO_FATAL_FAILURE(readLatestLag(*chains.at(referenceKey), referencePixels));
+            ASSERT_NO_FATAL_FAILURE(readLatestLag(chain, testPixels));
+            EXPECT_EQ(referencePixels, testPixels);
+        } else if (i != 0 && !frame.offscreen) {
+            EXPECT_NE(priorSlot, chain.mIdx);
+        }
+        EXPECT_FALSE(chain.mNeedsPropagation);
+        priorSlot = chain.mIdx;
     }
 }
 
