@@ -12,7 +12,8 @@ parser.add_argument("implementation", type=Path, help="path to KawaseBlurDualFil
 IMPLEMENTATION = parser.parse_args().implementation
 SOURCE = IMPLEMENTATION.read_text()
 START = SOURCE.index("bool KawaseBlurDualFilterV2::isPipelineAreaSparse")
-END = SOURCE.index("\nvoid KawaseBlurDualFilterV2::blurInto(", START)
+SHARED_EDGE = SOURCE.index("SkIRect KawaseBlurDualFilterV2::getFinalLagSharedEdge", START)
+END = SOURCE.index("\n}", SHARED_EDGE) + 2
 
 PREFIX = r"""
 #include <algorithm>

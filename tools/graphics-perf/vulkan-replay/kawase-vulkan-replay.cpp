@@ -51,10 +51,14 @@ struct Options {
     bool requireShared = false;
     bool baselineOnly = false;
     bool enableValidationLayer = false;
+    bool damage = false;
+    bool damageDenseOnly = false;
+    std::string damageFault;
 };
 
 Options options(int argc, char** argv) {
     Options result;
+    bool samplesSpecified = false;
     for (int i = 1; i < argc; ++i) {
         const std::string flag = argv[i];
         const auto argument = [&] {
@@ -69,6 +73,7 @@ Options options(int argc, char** argv) {
             result.deviceIndex = std::stoul(argument());
         } else if (flag == "--samples") {
             result.samples = std::stoul(argument());
+            samplesSpecified = true;
         } else if (flag == "--csv") {
             result.csv = argument();
         } else if (flag == "--force-core") {
@@ -85,21 +90,36 @@ Options options(int argc, char** argv) {
             result.requireShared = true;
         } else if (flag == "--baseline-only") {
             result.baselineOnly = true;
+        } else if (flag == "--damage" || flag == "--damage-dense-only") {
+            result.damage = true;
+            result.useStamp = true;
+            result.damageDenseOnly |= flag == "--damage-dense-only";
+        } else if (flag == "--damage-negative") {
+            result.damageFault = argument();
         } else if (flag == "--validation") {
             result.enableValidationLayer = true;
         } else {
             throw std::runtime_error("Unknown argument " + flag);
         }
     }
+    if (result.damage && !samplesSpecified) {
+        result.samples = result.damageFault.empty() ? 42 : 0;
+    }
     if (result.shaders.empty() || (result.requireShared && result.baselineOnly) ||
         (result.useStamp && (result.baselineOnly || result.forceCore || result.pilot)) ||
         (result.loadScratch && !result.useStamp) ||
+        (result.damage && (result.samples % 6 || result.requireShared || result.measureShared)) ||
+        (!result.damageFault.empty() &&
+         (!result.damage || result.damageDenseOnly || result.samples ||
+          (result.damageFault != "stale" && result.damageFault != "clip-padding"))) ||
         result.samples > 10000) {
         throw std::runtime_error("Usage: kawase-vulkan-replay --shaders DIRECTORY "
                                  "[--device INDEX] [--samples 0..10000] [--csv FILE] "
                                  "[--validation] "
                                  "[--baseline-only] [--require-shared] [--force-core] "
-                                 "[--stamp [--load-scratch] | --conditional-pilot] [--measure-shared]");
+                                 "[--stamp [--load-scratch] | --conditional-pilot] [--measure-shared] "
+                                 "[--damage [--damage-negative stale|clip-padding] | "
+                                 "--damage-dense-only]");
     }
     return result;
 }
@@ -284,6 +304,8 @@ public:
     ~Replay();
     void initialize(const Options& opts);
     bool run(const Case& test, unsigned samples, std::ostream* csv);
+    bool runDamage(const Case& test, VkRect2D changedSource, bool expectPartial,
+                   unsigned samples, const std::string& fault, std::ostream* csv);
 
 private:
     void initializeDevice(const Options& opts);
@@ -298,8 +320,9 @@ private:
     void begin(VkCommandBuffer command);
     void submit(VkCommandBuffer command);
     Sample render(const Target& target, const Case& test, VkPipeline pipeline, bool timed,
-                  const StampRegions* stamp = nullptr);
-    void upload(const Target& target, const Case& test, VkImageLayout oldLayout);
+                  const StampRegions* stamp = nullptr, const VkRect2D* damage = nullptr);
+    void upload(const Target& target, const Case& test, VkImageLayout oldLayout,
+                const std::vector<uint8_t>* sourceOverride = nullptr);
     std::vector<uint8_t> read(const Target& target, const Case& test);
     const char* modeName() const;
     std::string variantName() const;
@@ -323,6 +346,7 @@ private:
     VkPipelineLayout pipelineLayout{};
     VkRenderPass pass{};
     VkRenderPass scratchPass{};
+    VkRenderPass loadPass{};
     VkPipeline baseline{};
     VkPipeline shared{};
     VkPipeline instrumented{};
@@ -333,6 +357,7 @@ private:
     bool loadScratch{};
     bool requireShared{};
     bool measureShared{};
+    bool damageReplay{};
 };
 
 Replay::Target::~Target() {
@@ -360,6 +385,7 @@ Replay::~Replay() {
         vkDestroyPipeline(device, shared, nullptr);
         vkDestroyPipeline(device, baseline, nullptr);
         vkDestroyRenderPass(device, scratchPass, nullptr);
+        vkDestroyRenderPass(device, loadPass, nullptr);
         vkDestroyRenderPass(device, pass, nullptr);
         vkDestroyPipelineLayout(device, pipelineLayout, nullptr);
         vkDestroyDescriptorPool(device, descriptors, nullptr);
@@ -688,6 +714,10 @@ void Replay::initializeGraphics(const std::string& directory) {
     renderPass.subpassCount = 1;
     renderPass.pSubpasses = &subpass;
     check(vkCreateRenderPass(device, &renderPass, nullptr, &pass), "vkCreateRenderPass");
+    if (damageReplay) {
+        description.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        check(vkCreateRenderPass(device, &renderPass, nullptr, &loadPass), "vkCreateRenderPass load");
+    }
 
     if (mode == Mode::Stamp) {
         description.loadOp = loadScratch ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
@@ -730,7 +760,8 @@ void Replay::initializeGraphics(const std::string& directory) {
 
 void Replay::initialize(const Options& opts) {
     pilot = opts.pilot;
-    loadScratch = opts.loadScratch;
+    damageReplay = opts.damage;
+    loadScratch = opts.loadScratch || opts.damage;
     requireShared = opts.requireShared;
     measureShared = opts.measureShared;
     initializeDevice(opts);
@@ -920,8 +951,10 @@ void Replay::prepare(Target& target, const Case& test) {
     upload(target, test, VK_IMAGE_LAYOUT_UNDEFINED);
 }
 
-void Replay::upload(const Target& target, const Case& test, VkImageLayout oldLayout) {
-    const auto pixels = sourcePixels(test);
+void Replay::upload(const Target& target, const Case& test, VkImageLayout oldLayout,
+                    const std::vector<uint8_t>* sourceOverride) {
+    const auto generated = sourceOverride ? std::vector<uint8_t>{} : sourcePixels(test);
+    const auto& pixels = sourceOverride ? *sourceOverride : generated;
     void* mapping = nullptr;
     const VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, nullptr,
                                     target.staging.memory, 0, VK_WHOLE_SIZE};
@@ -951,7 +984,7 @@ void Replay::upload(const Target& target, const Case& test, VkImageLayout oldLay
 }
 
 Sample Replay::render(const Target& target, const Case& test, VkPipeline chosen, bool timed,
-                      const StampRegions* stamp) {
+                      const StampRegions* stamp, const VkRect2D* damage) {
     const auto beginCpu = std::clock();
     const auto command = target.command;
     begin(command);
@@ -959,7 +992,9 @@ Sample Replay::render(const Target& target, const Case& test, VkPipeline chosen,
                  VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                  VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
                  VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-                 VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+                 VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                 VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                         (damage ? VK_ACCESS_COLOR_ATTACHMENT_READ_BIT : 0));
     if (timed && queryPool) {
         vkCmdResetQueryPool(command, queryPool, 0, 2);
         vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, queryPool, 0);
@@ -1002,10 +1037,10 @@ Sample Replay::render(const Target& target, const Case& test, VkPipeline chosen,
     }
 
     const VkClearValue clear{};
-    info.renderPass = pass;
+    info.renderPass = damage ? loadPass : pass;
     info.framebuffer = target.framebuffer;
     info.renderArea = {{0, 0}, test.output};
-    info.clearValueCount = 1;
+    info.clearValueCount = damage ? 0 : 1;
     info.pClearValues = &clear;
     vkCmdBeginRenderPass(command, &info, VK_SUBPASS_CONTENTS_INLINE);
 
@@ -1016,7 +1051,7 @@ Sample Replay::render(const Target& target, const Case& test, VkPipeline chosen,
         draw(stampCopy, target.scratchDescriptor, stamp->tail, sizeof(stamp->edge), stamp->edge.data());
         blur(baseline, stamp->interior);
     } else if (pilot || chosen == baseline) {
-        blur(chosen, test.draw);
+        blur(chosen, damage ? *damage : test.draw);
     } else {
         const auto split = tailStart(test);
         auto head = test.draw;
@@ -1291,6 +1326,194 @@ bool Replay::run(const Case& test, unsigned samples, std::ostream* csv) {
     return passed;
 }
 
+uint64_t area(VkRect2D rect) {
+    return uint64_t(rect.extent.width) * rect.extent.height;
+}
+
+// Calculate a conservative footprint for this isolated final shader. The input
+// rectangle already identifies changed texels after the preceding blur stages.
+VkRect2D damageScissor(const Case& test, VkRect2D changed) {
+    VkRect2D result{};
+    int32_t* offset[] = {&result.offset.x, &result.offset.y};
+    uint32_t* extent[] = {&result.extent.width, &result.extent.height};
+    const int32_t low[] = {test.draw.offset.x, test.draw.offset.y};
+    const int32_t high[] = {low[0] + int32_t(test.draw.extent.width),
+                            low[1] + int32_t(test.draw.extent.height)};
+    const int32_t from[] = {changed.offset.x, changed.offset.y};
+    const int32_t to[] = {from[0] + int32_t(changed.extent.width),
+                          from[1] + int32_t(changed.extent.height)};
+    const double scale = 1.0f / test.geometry.inverseScale;
+    for (int i = 0; i < 2; ++i) {
+        // Invert the half-texel inset to recover the final stage's logical
+        // source clamp. Apply the Android last-hop bounds to this stage only.
+        const auto clampLo = int32_t(std::floor(test.geometry.bounds[i]));
+        const auto clampHi = int32_t(std::ceil(test.geometry.bounds[i + 2]));
+        const auto dirtyLo = std::max(from[i], clampLo);
+        const auto dirtyHi = std::min(to[i], clampHi);
+        if (dirtyLo >= dirtyHi) {
+            return {};
+        }
+        const double first = dirtyLo <= clampLo + 1 ? low[i] :
+                std::floor((dirtyLo - 2.0) * scale - test.geometry.radius - 1.0);
+        const double last = dirtyHi >= clampHi - 1 ? high[i] :
+                std::ceil((dirtyHi + 2.0) * scale + test.geometry.radius + 1.0);
+        *offset[i] = int32_t(std::clamp(first, double(low[i]), double(high[i])));
+        *extent[i] = uint32_t(std::clamp(last, double(*offset[i]), double(high[i])) - *offset[i]);
+    }
+    return result;
+}
+
+bool Replay::runDamage(const Case& test, VkRect2D changedSource, bool expectPartial,
+                       unsigned samples, const std::string& fault, std::ostream* csv) {
+    Target target(*this);
+    prepare(target, test);
+    constexpr auto shaderLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    const auto before = sourcePixels(test);
+    auto after = before;
+    const bool unchanged = !area(changedSource);
+    if (!unchanged) {
+        for (uint32_t y = 0; y < changedSource.extent.height; ++y) {
+            for (uint32_t x = 0; x < changedSource.extent.width; ++x) {
+                const auto index = (size_t(y + changedSource.offset.y) * test.source.width +
+                                    x + changedSource.offset.x) * 4;
+                for (unsigned channel = 0; channel < 3; ++channel) {
+                    after[index + channel] ^= 0xff;
+                }
+            }
+        }
+    }
+    auto scissor = unchanged ? VkRect2D{} : damageScissor(test, changedSource);
+    const auto fullArea = area(test.draw);
+    const auto partialArea = area(scissor);
+    const bool partial = partialArea && partialArea <= fullArea / 4 &&
+            fullArea - partialArea >= 4096;
+    if (expectPartial != partial) {
+        std::cout << test.label << " unexpected damage eligibility: area=" << partialArea
+                  << " full=" << fullArea << " result=FAIL\n";
+        return false;
+    }
+    if (partial && fault == "clip-padding") {
+        if (test.geometry.axis == 0) {
+            const auto limit = uint32_t(std::max(scissor.offset.x,
+                                                int32_t(test.logicalOutput.width)));
+            scissor.extent.width = std::min(scissor.extent.width, limit - scissor.offset.x);
+        } else {
+            const auto limit = uint32_t(std::max(scissor.offset.y,
+                                                int32_t(test.logicalOutput.height)));
+            scissor.extent.height = std::min(scissor.extent.height, limit - scissor.offset.y);
+        }
+    }
+    const auto stamp = stampRegions(test);
+    const auto* stampDraw = area(stamp.seed) ? &stamp : nullptr;
+    const bool reuse = unchanged || (fault == "stale" && partial);
+    const char* selection = reuse ? "reuse" : partial ? "partial" : "fallback";
+    const auto seedPreviousLag = [&] {
+        upload(target, test, shaderLayout, &before);
+        render(target, test, baseline, false);
+        upload(target, test, shaderLayout, &after);
+    };
+    render(target, test, baseline, false);
+    const auto prior = read(target, test);
+    upload(target, test, shaderLayout, &after);
+    render(target, test, baseline, false);
+    const auto reference = read(target, test);
+    render(target, test, baseline, false, stampDraw);
+    const auto sharing = read(target, test);
+
+    seedPreviousLag();
+    if (!reuse) {
+        render(target, test, baseline, false, partial ? nullptr : stampDraw,
+               partial ? &scissor : nullptr);
+    }
+    const auto candidate = read(target, test);
+    size_t inputEffects = 0;
+    size_t stampDifferences = 0;
+    size_t candidateDifferences = 0;
+    size_t firstDifference = 0;
+    for (size_t i = 0; i < reference.size(); ++i) {
+        inputEffects += reference[i] != prior[i];
+        stampDifferences += reference[i] != sharing[i];
+        if (reference[i] != candidate[i]) {
+            if (!candidateDifferences) {
+                firstDifference = i;
+            }
+            ++candidateDifferences;
+        }
+    }
+    const bool passed = !stampDifferences && !candidateDifferences &&
+            (unchanged ? inputEffects == 0 : inputEffects > 0);
+    std::cout << test.label << " output=" << test.output.width << 'x' << test.output.height
+              << " changed_source_texels=" << area(changedSource)
+              << " scissor=" << scissor.offset.x << ',' << scissor.offset.y << '+'
+              << scissor.extent.width << 'x' << scissor.extent.height
+              << " final_fragments=" << (reuse ? 0 : partial ? area(scissor) : fullArea)
+              << " stamp_seed_texels=" << area(stamp.seed)
+              << " compared_rgba8_bytes=" << 2 * reference.size()
+              << " changed_reference_bytes=" << inputEffects
+              << " stamp_differing_bytes=" << stampDifferences
+              << " candidate_differing_bytes=" << candidateDifferences
+              << " mode=" << selection;
+    if (candidateDifferences) {
+        const auto texel = firstDifference / 4;
+        std::cout << " first_mismatch=" << texel % test.output.width << ','
+                  << texel / test.output.width << ',' << firstDifference % 4;
+    }
+    std::cout << " result=" << (passed ? "PASS" : "FAIL") << '\n';
+    if (!passed || !samples || !test.timing) {
+        return passed;
+    }
+
+    const char* modes[] = {"baseline", "stamp", selection};
+    const std::array<std::array<unsigned, 3>, 6> orders{{
+            {{0, 1, 2}}, {{0, 2, 1}}, {{1, 0, 2}}, {{1, 2, 0}}, {{2, 0, 1}}, {{2, 1, 0}},
+    }};
+    std::array<std::vector<double>, 3> host, process, timestamps;
+    for (int pair = -6; pair < int(samples); ++pair) {
+        unsigned order = 0;
+        for (unsigned mode : orders[(pair + 6) % orders.size()]) {
+            seedPreviousLag();
+            const bool submits = mode != 2 || !reuse;
+            if (submits) {
+                const bool scoped = mode == 2 && partial;
+                const auto sample = render(target, test, baseline, true,
+                                           mode && !scoped ? stampDraw : nullptr,
+                                           scoped ? &scissor : nullptr);
+                if (pair >= 0) {
+                    host[mode].push_back(sample.hostMicroseconds);
+                    process[mode].push_back(sample.processMicroseconds);
+                    timestamps[mode].push_back(sample.gpuMicroseconds);
+                }
+            }
+            if (pair >= 0 && csv) {
+                *csv << test.label << ',' << pair << ',' << order << ',' << modes[mode] << ',';
+                if (submits) {
+                    *csv << host[mode].back() << ',' << process[mode].back() << ',';
+                    if (timestampBits) {
+                        *csv << timestamps[mode].back();
+                    }
+                } else {
+                    *csv << ",,";
+                }
+                *csv << '\n';
+            }
+            ++order;
+        }
+    }
+    for (unsigned mode = 0; mode < 3; ++mode) {
+        std::cout << test.label << " timing=" << modes[mode] << " samples=" << samples;
+        if (host[mode].empty()) {
+            std::cout << " submits=0 (no final-pass timing interval)\n";
+            continue;
+        }
+        stats("host_submit_to_fence_us", host[mode]);
+        stats("process_cpu_record_to_fence_us", process[mode]);
+        stats(properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU ? "software_device_timestamp_us" :
+              "gpu_timestamp_us", timestamps[mode]);
+        std::cout << '\n';
+    }
+    return true;
+}
+
 std::vector<Case> cases() {
     // Android's calculateFilterParams uses three levels at UI blur radius 60.
     const float radius60 = 60.0f * 0.57735f * 0.25f;
@@ -1331,6 +1554,38 @@ std::vector<Case> cases() {
     }
     return tests;
 }
+unsigned runDamageMatrix(Replay& replay, const Options& options, const std::vector<Case>& matrix,
+                         std::ostream* csv) {
+    unsigned count = 0, failed = 0;
+    const auto run = [&](Case test, const std::string& tag, VkRect2D sourceEdit, bool partial) {
+        ++count;
+        test.label += "-" + tag;
+        failed += !replay.runDamage(test, sourceEdit, partial, options.samples,
+                                    options.damageFault, csv);
+    };
+    const auto& portrait = matrix[0];
+    const auto& landscape = matrix[1];
+    if (!options.damageDenseOnly) {
+        run(portrait, "right-clamped-edit", {{167, 87}, {1, 23}}, true);
+        run(landscape, "bottom-clamped-edit", {{61, 167}, {29, 1}}, true);
+    }
+    if (options.damageFault.empty()) {
+        if (!options.damageDenseOnly) {
+            run(portrait, "unchanged", {}, false);
+        }
+        run(matrix[2], "dense-edit", {{0, 0}, matrix[2].source}, false);
+    }
+    if (!options.damageDenseOnly && options.damageFault.empty()) {
+        run(matrix[3], "interior-edit", {{28, 155}, {13, 19}}, true);
+        run(matrix[4], "fractional-offset-clamp-edit", {{138, 41}, {1, 3}}, true);
+        run(matrix[5], "odd-offset-edge-edit", {{20, 71}, {15, 1}}, true);
+        run(matrix[9], "leading-clamp-edit", {{2, 3}, {1, 4}}, false);
+        run(matrix[8], "one-texel-edit", {{0, 0}, {1, 1}}, false);
+    }
+    std::cout << "cases=" << count << " failed=" << failed << '\n';
+    return failed;
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -1350,8 +1605,13 @@ int main(int argc, char** argv) {
         }
         unsigned failed = 0;
         const auto matrix = cases();
-        for (const auto& test : matrix) {
-            failed += !replay.run(test, opts.samples, csv.is_open() ? &csv : nullptr);
+        if (opts.damage) {
+            failed = runDamageMatrix(replay, opts, matrix, csv.is_open() ? &csv : nullptr);
+        } else {
+            for (const auto& test : matrix) {
+                failed += !replay.run(test, opts.samples, csv.is_open() ? &csv : nullptr);
+            }
+            std::cout << "cases=" << matrix.size() << " failed=" << failed << '\n';
         }
         if (csv.is_open()) {
             csv.close();
@@ -1359,7 +1619,6 @@ int main(int argc, char** argv) {
                 throw std::runtime_error("Could not finish writing " + opts.csv);
             }
         }
-        std::cout << "cases=" << matrix.size() << " failed=" << failed << '\n';
         return failed ? 1 : 0;
     } catch (const std::exception& exception) {
         std::cerr << "error: " << exception.what() << '\n';
