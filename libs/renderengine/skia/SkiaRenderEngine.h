@@ -350,6 +350,7 @@ private:
     bool mEnableUnchangedBlurReuse = false;
     bool mEnableIncrementalBlur = false;
     bool mEnableBufferBlurReuse = false;
+    bool mEnableBufferUnchangedBlurReuse = false;
 
     // Mutex guarding rendering operations, so that internal state related to
     // rendering that is potentially modified by multiple threads is guaranteed thread-safe.

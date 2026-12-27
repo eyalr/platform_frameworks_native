@@ -97,6 +97,11 @@ protected:
 
     bool isProtected() const { return mSkiaRE->isProtected(); }
 
+    std::array<bool, 4> blurReuseOptions() const {
+        return {mSkiaRE->mEnableUnchangedBlurReuse, mSkiaRE->mEnableIncrementalBlur,
+                mSkiaRE->mEnableBufferBlurReuse, mSkiaRE->mEnableBufferUnchangedBlurReuse};
+    }
+
     RenderEngine::SkiaBackend activeBackend() const {
         mRE->getRenderEngineTid();
         return mSkiaRE->getActiveContext()->getBackend_onlyUseForCriticalWorkarounds();
@@ -211,6 +216,7 @@ protected:
         mSkiaRE->mEnableUnchangedBlurReuse = reuseUnchanged;
         mSkiaRE->mEnableIncrementalBlur = incremental;
         mSkiaRE->mEnableBufferBlurReuse = reuseBuffers;
+        mSkiaRE->mEnableBufferUnchangedBlurReuse = reuseUnchanged && reuseBuffers;
 
         auto result = mRE->drawLayers(display, layers, mBuffer, base::unique_fd()).get();
         ASSERT_TRUE(result.ok());
@@ -585,6 +591,59 @@ TEST_P(SkiaRenderEngineBlurTest, SharedFinalLagMatchesClippedPipelineAcrossFrame
         ASSERT_NO_FATAL_FAILURE(readLatestLag(ref, referencePixels));
         ASSERT_NO_FATAL_FAILURE(readLatestLag(opt, candidatePixels));
         EXPECT_EQ(referencePixels, candidatePixels);
+    }
+}
+
+TEST_P(SkiaRenderEngineBlurTest, DefaultReusesStableSolidLag) {
+    if (GetParam()->skiaBackend() != RenderEngine::SkiaBackend::Graphite) {
+        GTEST_SKIP() << "Unchanged lag reuse requires Graphite";
+    }
+    if (!base::GetProperty("debug.renderengine.kawase2_reuse_unchanged", "").empty() ||
+        base::GetBoolProperty("debug.renderengine.kawase2_incremental_blur", false)) {
+        GTEST_SKIP() << "Requires the default reuse and incremental settings";
+    }
+    const auto [defaultReuse, incremental, bufferReuse, bufferUnchangedReuse] =
+            blurReuseOptions();
+    ASSERT_TRUE(defaultReuse);
+    ASSERT_FALSE(incremental);
+    ASSERT_FALSE(bufferReuse);
+    ASSERT_FALSE(bufferUnchangedReuse);
+
+    DisplaySettings reference;
+    reference.namePlusId = "solid_reuse_disabled";
+    reference.physicalDisplay = Rect(0, 0, 128, 256);
+    reference.clip = reference.physicalDisplay;
+    reference.outputDataspace = ui::Dataspace::SRGB;
+    DisplaySettings candidate = reference;
+    candidate.namePlusId = "solid_reuse_default";
+    const BlurSwapChainKey referenceKey(reference.namePlusId, std::nullopt, -1);
+    const BlurSwapChainKey candidateKey(candidate.namePlusId, std::nullopt, -1);
+
+    auto layers = blurReplayLayers(0, 12, 75.f);
+    std::vector<uint8_t> referencePixels, candidatePixels;
+    int previousSlot = -1;
+    for (int i = 0; i < 5; ++i) {
+        SCOPED_TRACE(i);
+        if (i == 4) {
+            layers[0].source.solidColor = half3(0.f, 0.f, 1.f);
+        }
+        ASSERT_NO_FATAL_FAILURE(drawBlurFrameAndReadPixels(reference, layers, true,
+                                                          referencePixels));
+        ASSERT_NO_FATAL_FAILURE(drawBlurFrameAndReadPixels(candidate, layers, true,
+                                                          candidatePixels, false, defaultReuse));
+        EXPECT_EQ(referencePixels, candidatePixels);
+
+        const auto& chains = getActiveBlurSwapChains();
+        const auto& chain = *chains.at(candidateKey);
+        if (i == 2 || i == 3) {
+            EXPECT_EQ(previousSlot, chain.mIdx);
+            ASSERT_NO_FATAL_FAILURE(readLatestLag(*chains.at(referenceKey), referencePixels));
+            ASSERT_NO_FATAL_FAILURE(readLatestLag(chain, candidatePixels));
+            EXPECT_EQ(referencePixels, candidatePixels);
+        } else {
+            EXPECT_NE(previousSlot, chain.mIdx);
+        }
+        previousSlot = chain.mIdx;
     }
 }
 

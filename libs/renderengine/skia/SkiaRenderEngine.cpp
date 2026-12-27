@@ -441,13 +441,18 @@ SkiaRenderEngine::SkiaRenderEngine(Threaded threaded, PixelFormat pixelFormat,
         }
         case BlurAlgorithm::KawaseDualFilterV2: {
             ALOGD("Background Blurs Enabled (Kawase dual-filtering V2 algorithm)");
-            mEnableUnchangedBlurReuse =
-                    base::GetBoolProperty("debug.renderengine.kawase2_reuse_unchanged", false);
+            constexpr char kReuseUnchangedProperty[] =
+                    "debug.renderengine.kawase2_reuse_unchanged";
+            mEnableUnchangedBlurReuse = base::GetBoolProperty(kReuseUnchangedProperty, true);
             mEnableIncrementalBlur =
                     base::GetBoolProperty("debug.renderengine.kawase2_incremental_blur", false);
-            mEnableBufferBlurReuse =
-                    (mEnableUnchangedBlurReuse || mEnableIncrementalBlur) &&
+            const bool enableBufferReuse =
                     base::GetBoolProperty("debug.renderengine.kawase2_buffer_reuse", false);
+            // Buffered exact reuse and partial updates retain their respective opt-ins.
+            mEnableBufferUnchangedBlurReuse =
+                    enableBufferReuse && base::GetBoolProperty(kReuseUnchangedProperty, false);
+            mEnableBufferBlurReuse =
+                    mEnableBufferUnchangedBlurReuse || (enableBufferReuse && mEnableIncrementalBlur);
             mBlurFilter = std::make_unique<KawaseBlurDualFilterV2>(mRuntimeEffectManager, mCapture,
                                                                    mTextureCleanupMgr);
             break;
@@ -1692,6 +1697,7 @@ void SkiaRenderEngine::drawLayersInternal(
     std::optional<UnchangedBlurSource> unchangedBlurSource;
     std::shared_ptr<LayerSwapChain> unchangedBlurChain;
     bool reusedUnchangedBlur = false;
+    bool canReuseUnchangedSource = false;
     const bool canCheckBlurSource = (mEnableUnchangedBlurReuse || mEnableIncrementalBlur) &&
             !display.skipBlurTracking &&
             !display.namePlusId.empty() && activePipelinedBlurCount == 1 && !mInProtectedContext &&
@@ -1896,7 +1902,10 @@ void SkiaRenderEngine::drawLayersInternal(
                                         : std::nullopt);
                         if (unchangedBlurSource) {
                             unchangedBlurChain = swapChainSp;
-                            if (mEnableUnchangedBlurReuse &&
+                            canReuseUnchangedSource = mEnableUnchangedBlurReuse &&
+                                    (unchangedBlurSource->buffers.empty() ||
+                                     mEnableBufferUnchangedBlurReuse);
+                            if (canReuseUnchangedSource &&
                                 swapChainPtr->mBlurSourceHistory.matches(currentDisplayFrame,
                                                                           *unchangedBlurSource)) {
                                 if (auto image = mBlurFilter->readPipelinedBlur(context, display,
@@ -2499,7 +2508,7 @@ void SkiaRenderEngine::drawLayersInternal(
         }
     }
 
-    if (unchangedBlurChain && mEnableUnchangedBlurReuse) {
+    if (unchangedBlurChain && canReuseUnchangedSource) {
         // A hit has no new blur submission. Its lag stays in the same slot, and a
         // future miss can still display it while producing that frame's new lag.
         unchangedBlurChain->mBlurSourceHistory.finishFrame(
