@@ -19,6 +19,7 @@
 #include <SkCanvas.h>
 #include <SkImage.h>
 #include <SkPaint.h>
+#include <SkPoint.h>
 #include <SkRuntimeEffect.h>
 #include <SkSurface.h>
 #include <common/FlagManager.h>
@@ -116,6 +117,10 @@ private:
     static SkIRect getFinalLagSharedEdge(const SkISize& logicalInput, const SkISize& logicalOutput,
                                         const SkISize& backing, float radius);
 
+    static SkIRect getFinalLagDamage(const SkIRect& sourceDamage, const SkIRect& clamp,
+                                     const SkPoint& sourceOrigin, const SkImageInfo imageInfos[],
+                                     const SkImageInfo& backing, const FilterParams& params);
+
     SkPaint makeBlurPaint(sk_sp<SkShader> input, const SkIRect& srcRect,
                           const SkMatrix& srcRectToInputMatrix, bool inputEdgesNeedClamp,
                           float radius, float alpha, const sk_sp<SkRuntimeEffect>& blurEffect) const;
@@ -128,13 +133,15 @@ private:
                   const sk_sp<SkImage>& readImage, const SkIRect& srcRect,
                   const bool inputEdgesNeedClamp, const float radius, const float alpha,
                   const sk_sp<SkRuntimeEffect>&, const char* label,
-                  const SkImageInfo* logicalOutput = nullptr) const;
+                  const SkImageInfo* logicalOutput = nullptr,
+                  const SkIRect* exactClip = nullptr) const;
 
     void blurInto(const sk_sp<SkSurface>& drawSurface, const sk_sp<SkShader> input,
                   const SkIRect& srcRect, const SkMatrix& srcRectToInputMatrix,
                   const bool inputEdgesNeedClamp, const float radius, const float alpha,
                   const sk_sp<SkRuntimeEffect>&, const char* label,
-                  const SkImageInfo* logicalOutput = nullptr) const;
+                  const SkImageInfo* logicalOutput = nullptr,
+                  const SkIRect* exactClip = nullptr) const;
 
     void executeCascadeBlur(sk_sp<SkSurface> surfaces[], const SkImageInfo imageInfos[],
                             const int filterPasses, const float filterDepth, const float step,

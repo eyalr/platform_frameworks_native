@@ -17,6 +17,8 @@
 #pragma once
 
 #include <include/core/SkImageInfo.h>
+#include <include/core/SkRect.h>
+#include <array>
 #include <ui/GraphicTypes.h>
 #include <ui/Size.h>
 #include <memory>
@@ -69,6 +71,15 @@ struct LayerSwapChain {
     int64_t mLastActiveTime = 0;
     uint64_t mLastActiveFrameNumber = 0;
     std::optional<uint32_t> mCurrentLayerId = std::nullopt;
+
+    // Latches after a proven source reaches the chain. Keep invalidating
+    // its records on writes even if incremental blur is switched off.
+    bool mTrackIncrementalDamage = false;
+    // Records correspond to the physical write slots. A reuse hit does not
+    // rotate them, and scratch draws invalidate them before touching a slot.
+    std::array<std::shared_ptr<const UnchangedBlurSource>, 2> mLagSources;
+    SkIRect mNextInputDamage = SkIRect::MakeEmpty();
+    SkIRect mFinalLagDamage = SkIRect::MakeEmpty();
 };
 
 } // namespace skia

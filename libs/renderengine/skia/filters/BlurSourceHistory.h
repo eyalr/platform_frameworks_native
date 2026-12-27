@@ -18,6 +18,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <utility>
 
 namespace android::renderengine::skia {
 
@@ -31,13 +32,14 @@ public:
         return mKey && frame > mFrame && frame - mFrame == 1 && *mKey == key;
     }
 
-    void finishFrame(uint64_t frame, const Key& key, bool reused, bool submitted) {
+    void finishFrame(uint64_t frame, const Key& key, bool reused, bool submitted,
+                     std::shared_ptr<const Key> submittedKey = nullptr) {
         if (!submitted) {
             reset();
             return;
         }
         if (!reused) {
-            mKey = std::make_shared<const Key>(key);
+            mKey = submittedKey ? std::move(submittedKey) : std::make_shared<const Key>(key);
         }
         mFrame = frame;
     }

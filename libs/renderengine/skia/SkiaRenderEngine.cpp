@@ -125,6 +125,7 @@ struct UnchangedBlurSource {
         std::array<uint32_t, 4> bounds;
         std::array<uint32_t, 9> transform;
         std::array<uint32_t, 4> color;
+        std::optional<SkIRect> deviceBounds;
         ui::Dataspace dataspace;
         uint32_t whitePoint;
         bool disableBlending;
@@ -414,6 +415,8 @@ SkiaRenderEngine::SkiaRenderEngine(Threaded threaded, PixelFormat pixelFormat,
             ALOGD("Background Blurs Enabled (Kawase dual-filtering V2 algorithm)");
             mEnableUnchangedBlurReuse =
                     base::GetBoolProperty("debug.renderengine.kawase2_reuse_unchanged", false);
+            mEnableIncrementalBlur =
+                    base::GetBoolProperty("debug.renderengine.kawase2_incremental_blur", false);
             mBlurFilter = std::make_unique<KawaseBlurDualFilterV2>(mRuntimeEffectManager, mCapture,
                                                                    mTextureCleanupMgr);
             break;
@@ -598,7 +601,7 @@ static std::optional<UnchangedBlurSource> makeUnchangedBlurSource(
         const std::vector<LayerSettings>& layers, const LayerSettings& blurLayer,
         const DisplaySettings& display, float maxLayerWhitePoint, float displayDimmingRatio,
         const SkImageInfo& inputInfo, const SkSurfaceProps& inputProps, const SkRect& blurRect,
-        bool offscreen) {
+        bool offscreen, const SkMatrix* deviceFromDisplay) {
     using DimmingStage = aidl::android::hardware::graphics::composer3::DimmingStage;
     if (blurLayer.blurThrottlingTargetFps > 0 || !blurLayer.blurRegions.empty() ||
         !blurRect.isFinite() || display.physicalDisplay.isEmpty() || display.clip.isEmpty() ||
@@ -683,6 +686,22 @@ static std::optional<UnchangedBlurSource> makeUnchangedBlurSource(
         }
         auto& solid = source.layers[source.layerCount++];
         solid.bounds = rectBits(bounds);
+        if (deviceFromDisplay) {
+            const auto mapped = SkMatrix::Concat(*deviceFromDisplay, transform);
+            if (mapped.isFinite() && mapped.rectStaysRect()) {
+                auto deviceRect = mapped.mapRect(bounds);
+                if (deviceRect.isFinite()) {
+                    // Bound antialiasing and subpixel rounding before
+                    // restricting the result to valid source-image texels.
+                    deviceRect.outset(2.f, 2.f);
+                    if (deviceRect.intersect(SkRect::Make(inputInfo.bounds()))) {
+                        solid.deviceBounds = deviceRect.roundOut();
+                    } else {
+                        solid.deviceBounds = SkIRect::MakeEmpty();
+                    }
+                }
+            }
+        }
         for (size_t i = 0; i < solid.transform.size(); ++i) {
             solid.transform[i] = floatBits(transform[i]);
         }
@@ -695,6 +714,35 @@ static std::optional<UnchangedBlurSource> makeUnchangedBlurSource(
     return source;
 }
 
+// Compare the current composited source with the source last written to this
+// physical lag slot. The other lag slot can contain a different frame.
+static SkIRect findSolidColorDamage(const UnchangedBlurSource& prev,
+                                    const UnchangedBlurSource& current) {
+    if (prev.layerCount != current.layerCount) {
+        return SkIRect::MakeEmpty();
+    }
+    auto reference = current;
+    reference.layers = prev.layers;
+    if (reference != prev) {
+        return SkIRect::MakeEmpty();
+    }
+
+    SkIRect damage = SkIRect::MakeEmpty();
+    for (size_t i = 0; i < current.layerCount; ++i) {
+        const auto& layer = current.layers[i];
+        const auto& old = prev.layers[i];
+        if (layer == old) {
+            continue;
+        }
+        auto unchanged = layer;
+        unchanged.color = old.color;
+        if (unchanged != old || !layer.deviceBounds.has_value()) {
+            return SkIRect::MakeEmpty();
+        }
+        damage.join(*layer.deviceBounds);
+    }
+    return damage;
+}
 
 GrContextOptions::PersistentCache& SkiaRenderEngine::ganeshPersistentCache(const void* identity,
                                                                            ssize_t size) {
@@ -1481,7 +1529,7 @@ void SkiaRenderEngine::drawLayersInternal(
                                                      .regionIndex = -1};
                 auto it = mActiveBlurSwapChains.find(displayKey);
                 if (it != mActiveBlurSwapChains.end() && it->second) {
-                    it->second->mInitialChainAcquired = false;
+                    mBlurFilter->firstFrame(it->second.get());
                 }
             }
             // Update last active time for all swap chains that are active in this frame
@@ -1545,11 +1593,15 @@ void SkiaRenderEngine::drawLayersInternal(
     std::optional<UnchangedBlurSource> unchangedBlurSource;
     std::shared_ptr<LayerSwapChain> unchangedBlurChain;
     bool reusedUnchangedBlur = false;
-    const bool canCheckUnchangedBlur = mEnableUnchangedBlurReuse && !display.skipBlurTracking &&
+    const bool canCheckBlurSource = (mEnableUnchangedBlurReuse || mEnableIncrementalBlur) &&
+            !display.skipBlurTracking &&
             !display.namePlusId.empty() && activePipelinedBlurCount == 1 && !mInProtectedContext &&
             !mCapture.isCaptureRunning() && !mRenderDocCaptureNextFrame &&
             context->getBackend_onlyUseForCriticalWorkarounds() ==
                     RenderEngine::SkiaBackend::Graphite;
+    const SkMatrix deviceFromDisplay = mEnableIncrementalBlur && canCheckBlurSource
+            ? canvas->getTotalMatrix()
+            : SkMatrix::I();
     for (const auto& layer : layers) {
         SFTRACE_FORMAT("DrawLayer: %s", layer.name.c_str());
 
@@ -1740,21 +1792,31 @@ void SkiaRenderEngine::drawLayersInternal(
                     // Result is only valid until the next call to generateTemporaryImage (for a
                     // given BlurFilter). Safe to invalidate after all desired drawBlurRegion
                     // invocations have been made for a particular blurred SkImage.
-                    if (canCheckUnchangedBlur && swapChainPtr && !swapChainPtr->mScratchModeOnly &&
+                    if (canCheckBlurSource && swapChainPtr && !swapChainPtr->mScratchModeOnly &&
                         layer.backgroundBlurRadius > 0) {
                         unchangedBlurSource = makeUnchangedBlurSource(
                                 layers, layer, display, maxLayerWhitePoint, displayDimmingRatio,
                                 blurInput->imageInfo(), activeSurface->props(), blurRect,
-                                blurCompositionLayer == &layer);
+                                blurCompositionLayer == &layer,
+                                mEnableIncrementalBlur ? &deviceFromDisplay : nullptr);
                         if (unchangedBlurSource) {
                             unchangedBlurChain = swapChainSp;
-                            if (swapChainPtr->mBlurSourceHistory.matches(currentDisplayFrame,
+                            if (mEnableUnchangedBlurReuse &&
+                                swapChainPtr->mBlurSourceHistory.matches(currentDisplayFrame,
                                                                           *unchangedBlurSource)) {
                                 if (auto image = mBlurFilter->readPipelinedBlur(context, display,
                                                                                *swapChainPtr)) {
                                     SFTRACE_NAME("KawaseBlur_ReuseUnchangedLag");
                                     reusedUnchangedBlur = true;
                                     return image;
+                                }
+                            }
+                            if (mEnableIncrementalBlur) {
+                                swapChainPtr->mTrackIncrementalDamage = true;
+                                const auto& prior = swapChainPtr->mLagSources[swapChainPtr->mIdx];
+                                if (prior) {
+                                    swapChainPtr->mNextInputDamage =
+                                            findSolidColorDamage(*prior, *unchangedBlurSource);
                                 }
                             }
                         }
@@ -2311,6 +2373,7 @@ void SkiaRenderEngine::drawLayersInternal(
     // on its completion, the GPU can execute these intensive blur passes asynchronously
     // in the background, off the critical path of the next frame's CPU composition.
     bool submittedUnchangedBlur = false;
+    std::shared_ptr<const UnchangedBlurSource> submittedBlurSource;
     if (mBlurFilter && mBlurFilter->supportsPipelining()) {
         std::vector<std::shared_ptr<LayerSwapChain>> chainsToPropagate;
         for (auto& [_, chainPtr] : mActiveBlurSwapChains) {
@@ -2327,17 +2390,24 @@ void SkiaRenderEngine::drawLayersInternal(
                 const auto blurResult = flushAndSubmit(context, "KawaseBlurAsync", options);
                 if (chainPtr == unchangedBlurChain) {
                     submittedUnchangedBlur = blurResult.has_value();
+                    if (mEnableIncrementalBlur && res.has_value() && submittedUnchangedBlur) {
+                        const uint8_t submittedSlot = (chainPtr->mIdx + 1) % 2;
+                        submittedBlurSource =
+                                std::make_shared<const UnchangedBlurSource>(*unchangedBlurSource);
+                        chainPtr->mLagSources[submittedSlot] = submittedBlurSource;
+                    }
                 }
             }
         }
     }
 
-    if (unchangedBlurChain) {
+    if (unchangedBlurChain && mEnableUnchangedBlurReuse) {
         // A hit has no new blur submission. Its lag stays in the same slot, and a
         // future miss can still display it while producing that frame's new lag.
         unchangedBlurChain->mBlurSourceHistory.finishFrame(
                 currentDisplayFrame, *unchangedBlurSource, reusedUnchangedBlur,
-                res.has_value() && (reusedUnchangedBlur || submittedUnchangedBlur));
+                res.has_value() && (reusedUnchangedBlur || submittedUnchangedBlur),
+                std::move(submittedBlurSource));
     }
 
     if (mRenderDocCaptureNextFrame) {

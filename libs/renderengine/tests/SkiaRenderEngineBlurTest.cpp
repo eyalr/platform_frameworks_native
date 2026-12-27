@@ -200,7 +200,7 @@ protected:
     void drawBlurFrameAndReadPixels(const DisplaySettings& display,
                                     const std::vector<LayerSettings>& layers, bool clip,
                                     std::vector<uint8_t>& pixels, bool shareFinalLag = false,
-                                    bool reuseUnchanged = false) {
+                                    bool reuseUnchanged = false, bool incremental = false) {
         // The render fence can signal before asynchronous propagation has completed recording.
         // Drain the threaded work queue before changing the per-filter test switch.
         mRE->getRenderEngineTid();
@@ -208,6 +208,7 @@ protected:
         filter->mEnableIntermediateClipping = clip;
         filter->mEnableFinalLagSharing = shareFinalLag;
         mSkiaRE->mEnableUnchangedBlurReuse = reuseUnchanged;
+        mSkiaRE->mEnableIncrementalBlur = incremental;
 
         auto result = mRE->drawLayers(display, layers, mBuffer, base::unique_fd()).get();
         ASSERT_TRUE(result.ok());
@@ -684,6 +685,129 @@ TEST_P(SkiaRenderEngineBlurTest, UnchangedWarmLagMatchesTheReferenceAcrossInvali
             EXPECT_FALSE(chain.mNeedsPropagation);
             priorSlot = chain.mIdx;
         }
+    }
+}
+
+TEST_P(SkiaRenderEngineBlurTest, IncrementalFinalLagMatchesSharingForTwoFramesOfSolidEdits) {
+    if (GetParam()->skiaBackend() != RenderEngine::SkiaBackend::Graphite) {
+        GTEST_SKIP() << "Incremental final-lag damage requires Graphite";
+    }
+    ASSERT_EQ(activeBackend(), RenderEngine::SkiaBackend::Graphite);
+
+    constexpr int kWidth = 768;
+    constexpr int kHeight = 1536;
+    mBuffer = std::make_shared<impl::ExternalTexture>(
+            sp<GraphicBuffer>::make(kWidth, kHeight, HAL_PIXEL_FORMAT_RGBA_8888, 1u,
+                                    static_cast<uint64_t>(GRALLOC_USAGE_SW_READ_OFTEN |
+                                                          GRALLOC_USAGE_SW_WRITE_OFTEN |
+                                                          GRALLOC_USAGE_HW_RENDER |
+                                                          GRALLOC_USAGE_HW_TEXTURE),
+                                    "incremental-blur-output"),
+            *mRE, impl::ExternalTexture::Usage::READABLE | impl::ExternalTexture::Usage::WRITEABLE);
+
+    DisplaySettings ref;
+    ref.namePlusId = "incremental_blur_reference";
+    ref.physicalDisplay = Rect(0, 0, kWidth, kHeight);
+    ref.clip = ref.physicalDisplay;
+    ref.outputDataspace = ui::Dataspace::SRGB;
+    DisplaySettings candidate = ref;
+    candidate.namePlusId = "incremental_blur_candidate";
+    const BlurSwapChainKey refKey(ref.namePlusId, std::nullopt, -1);
+    const BlurSwapChainKey candidateKey(candidate.namePlusId, std::nullopt, -1);
+
+    LayerSettings background{};
+    background.geometry.boundaries = FloatRect(0, 0, kWidth, kHeight);
+    background.source.solidColor = half3(0.2f, 0.4f, 0.8f);
+    background.alpha = 1.f;
+
+    LayerSettings left = background;
+    left.geometry.boundaries = FloatRect(371, 744, 394, 764);
+    LayerSettings right = background;
+    right.geometry.boundaries = FloatRect(394, 763, 417, 783);
+
+    LayerSettings blur{};
+    blur.geometry.boundaries = FloatRect(30.25f, 80.5f, 752.5f, 1516.25f);
+    blur.uniqueLayerId = 42;
+    blur.skipContentDraw = true;
+
+    std::vector<uint8_t> referencePixels, candidatePixels;
+    for (size_t frame = 0; frame < 14; ++frame) {
+        SCOPED_TRACE(frame);
+        blur.backgroundBlurRadius = frame < 7 ? 18 : 12;
+        if (frame % 2 == 0) {
+            left.source.solidColor = half3(0.f, 1.f, static_cast<float>(frame) / 14.f);
+        } else {
+            right.source.solidColor = half3(static_cast<float>(frame) / 14.f, 0.f, 1.f);
+        }
+        // This changes a dense, but still provable, rectangle for the current
+        // frame and the following one because the next write slot lags by two.
+        if (frame == 11) {
+            background.source.solidColor = half3(0.7f, 0.1f, 0.5f);
+        }
+        const std::vector layers{background, left, right, blur};
+        ASSERT_NO_FATAL_FAILURE(drawBlurFrameAndReadPixels(ref, layers, true, referencePixels, true));
+        ASSERT_NO_FATAL_FAILURE(drawBlurFrameAndReadPixels(candidate, layers, true, candidatePixels,
+                                                          true, false, true));
+        EXPECT_EQ(referencePixels, candidatePixels);
+
+        const auto& chains = getActiveBlurSwapChains();
+        ASSERT_TRUE(chains.contains(refKey));
+        ASSERT_TRUE(chains.contains(candidateKey));
+        const auto& refChain = *chains.at(refKey);
+        const auto& candidateChain = *chains.at(candidateKey);
+        EXPECT_EQ(refChain.mIdx, candidateChain.mIdx);
+        const bool expectPartial = (frame >= 3 && frame <= 6) || frame == 9 ||
+                frame == 10 || frame == 13;
+        EXPECT_EQ(expectPartial, !candidateChain.mFinalLagDamage.isEmpty());
+        ASSERT_NO_FATAL_FAILURE(readLatestLag(refChain, referencePixels));
+        ASSERT_NO_FATAL_FAILURE(readLatestLag(candidateChain, candidatePixels));
+        EXPECT_EQ(referencePixels, candidatePixels);
+    }
+
+    // Use fresh chains for the combined path. The right edit only reaches
+    // the newest slot before the two reuse hits. Updating the older slot
+    // must pick up that edit as well as the current left edit.
+    ref.namePlusId = "incremental_reuse_reference";
+    candidate.namePlusId = "incremental_reuse_candidate";
+    const BlurSwapChainKey reuseRefKey(ref.namePlusId, std::nullopt, -1);
+    const BlurSwapChainKey reuseCandidateKey(candidate.namePlusId, std::nullopt, -1);
+    left.source.solidColor = right.source.solidColor = background.source.solidColor;
+    right.geometry.boundaries = FloatRect(500, 820, 523, 840);
+    LayerSettings foreground{};
+    foreground.geometry.boundaries = FloatRect(0, 0, 13, 13);
+    foreground.alpha = 1.f;
+    uint8_t priorIndex = 0;
+    for (size_t frame = 0; frame < 7; ++frame) {
+        SCOPED_TRACE(frame);
+        if (frame == 1) {
+            left.source.solidColor = half3(0.f, 1.f, 0.f);
+        } else if (frame == 2) {
+            right.source.solidColor = half3(0.f, 0.f, 1.f);
+        } else if (frame == 5) {
+            left.source.solidColor = half3(1.f, 1.f, 0.f);
+        }
+        foreground.source.solidColor = frame % 2 ? half3(1.f, 1.f, 1.f) : half3(0.f, 0.f, 0.f);
+        const std::vector layers{background, left, right, blur, foreground};
+        ASSERT_NO_FATAL_FAILURE(drawBlurFrameAndReadPixels(ref, layers, true, referencePixels, true));
+        ASSERT_NO_FATAL_FAILURE(drawBlurFrameAndReadPixels(candidate, layers, true, candidatePixels,
+                                                          true, true, true));
+        EXPECT_EQ(referencePixels, candidatePixels);
+
+        const auto& chains = getActiveBlurSwapChains();
+        ASSERT_TRUE(chains.contains(reuseRefKey));
+        ASSERT_TRUE(chains.contains(reuseCandidateKey));
+        const auto& refChain = *chains.at(reuseRefKey);
+        const auto& candidateChain = *chains.at(reuseCandidateKey);
+        if (frame == 3 || frame == 4 || frame == 6) {
+            EXPECT_EQ(priorIndex, candidateChain.mIdx);
+        } else if (frame == 5) {
+            EXPECT_NE(priorIndex, candidateChain.mIdx);
+            EXPECT_FALSE(candidateChain.mFinalLagDamage.isEmpty());
+        }
+        priorIndex = candidateChain.mIdx;
+        ASSERT_NO_FATAL_FAILURE(readLatestLag(refChain, referencePixels));
+        ASSERT_NO_FATAL_FAILURE(readLatestLag(candidateChain, candidatePixels));
+        EXPECT_EQ(referencePixels, candidatePixels);
     }
 }
 
