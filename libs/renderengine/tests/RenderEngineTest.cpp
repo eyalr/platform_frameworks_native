@@ -1558,6 +1558,23 @@ TEST_P(RenderEngineTest, drawLayers_fillBufferAndBlurBackground_colorSource) {
     fillBufferAndBlurBackground<ColorSourceVariant>();
 }
 
+TEST_P(RenderEngineTest, drawLayers_withoutOutsetKeepsContentOutsideOutsetCrop) {
+    DisplaySettings display;
+    display.outputDataspace = ui::Dataspace::V0_SRGB_LINEAR;
+    display.physicalDisplay = fullscreenRect();
+    display.clip = fullscreenRect();
+
+    LayerSettings layer{};
+    layer.geometry.boundaries = fullscreenRect().toFloatRect();
+    layer.geometry.originalBounds = layer.geometry.boundaries;
+    layer.geometry.otherCrop = FloatRect(4.f, 5.f, 26.f, 29.f);
+    layer.sourceDataspace = display.outputDataspace;
+    layer.source.solidColor = half3(0.f, 1.f, 0.f);
+    layer.alpha = 1.f;
+    ASSERT_NO_FATAL_FAILURE(invokeDraw(display, {layer}));
+    expectBufferColor(fullscreenRect(), 0, 255, 0, 255);
+}
+
 TEST_P(RenderEngineTest, drawLayers_zeroRadiusRegionsPreserveBackdropAndClips) {
     if (!mRE->supportsBackgroundBlur()) {
         GTEST_SKIP() << "Requires background blur";
