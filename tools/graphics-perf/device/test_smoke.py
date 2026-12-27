@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""Exercise capture orchestration and SQL against fake adb and Trace Processor."""
+import csv
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parent
+
+ADB = """import sys, time
+args = sys.argv[3:]
+if args == ['get-state']:
+    print('device')
+elif args == ['shell', 'perfetto --query']:
+    print('  gpu.renderstages.mali (producer=vendor.gpu)')
+elif args[:3] == ['shell', '-T', 'perfetto']:
+    config = sys.stdin.read()
+    for required in ['linux.ftrace', 'android.surfaceflinger.frametimeline',
+                     'android.power', 'collect_power_rails']:
+        assert required in config
+    assert args[3:] == ['--txt', '-c', '-', '-o', '-']
+    expected_gpu = 'gpu.renderstages.adreno' if sys.argv[2] == 'override' else 'gpu.renderstages.mali'
+    assert 'name: "' + expected_gpu + '"' in config
+    assert 'name: "gpu.renderstages"' not in config
+    time.sleep(0.2)
+    sys.stdout.buffer.write(b'fake protobuf capture')
+else:
+    assert args[0] == 'shell'
+    print('fake device output')
+"""
+
+TP = """import csv, pathlib, sqlite3, sys
+db = sqlite3.connect(':memory:')
+db.executescript('''
+CREATE TABLE trace_bounds(start_ts,end_ts);
+INSERT INTO trace_bounds VALUES (0,10000000000);
+CREATE TABLE process(upid,name);
+INSERT INTO process VALUES (1,'/system/bin/surfaceflinger'),(2,'app.demo');
+CREATE TABLE thread(utid,upid);
+INSERT INTO thread VALUES (10,1),(11,2);
+CREATE TABLE actual_frame_timeline_slice(display_frame_token,ts,dur,upid,surface_frame_token);
+INSERT INTO actual_frame_timeline_slice VALUES (1,2000000000,1000000000,1,0),
+    (2,4000000000,1000000000,1,0),(2,4000000000,900000000,1,0),
+    (3,9100000000,300000000,1,0),(4,4000000000,1000000000,1,12);
+CREATE TABLE sched(utid,ts,dur);
+INSERT INTO sched VALUES (10,500000000,1000000000),(11,4000000000,1000000000);
+CREATE TABLE gpu_slice(name,ts,dur);
+INSERT INTO gpu_slice VALUES ('render',2000000000,100000000);
+CREATE TABLE counter_track(id,name);
+INSERT INTO counter_track VALUES (1,'power.rail.demo'),(2,'power.rail.reset');
+CREATE TABLE counter(id,track_id,ts,value);
+INSERT INTO counter VALUES (1,1,2000000000,100),(2,1,6000000000,400),
+    (3,2,2000000000,500),(4,2,6000000000,100);
+CREATE TABLE stats(name,idx,severity,source,value);
+''')
+if sys.argv[1] == '-q':
+    assert len(sys.argv) == 4
+    query_path, trace_path = sys.argv[2:]
+else:
+    assert sys.argv[1:5] == ['query', '--format', 'csv', '-f']
+    query_path, trace_path = sys.argv[5:]
+if pathlib.Path(trace_path).name == 'unsupported.pftrace':
+    db.executescript('DELETE FROM actual_frame_timeline_slice; DELETE FROM gpu_slice; DELETE FROM counter;')
+sql = pathlib.Path(query_path).read_text()
+statements = sql.strip().rstrip(';').split(';')
+for stmt in statements[:-1]:
+    db.execute(stmt)
+rows = db.execute(statements[-1])
+out = csv.writer(sys.stdout)
+out.writerow([column[0] for column in rows.description])
+out.writerows(rows)
+"""
+
+
+def fake(path: Path, code: str) -> Path:
+    path.write_text(f"#!{sys.executable}\n" + code)
+    path.chmod(0o755)
+    return path
+
+
+def read_rows(path: Path, name: str) -> list[dict[str, str]]:
+    with (path / f"{name}.csv").open(newline="") as stream:
+        return list(csv.DictReader(stream))
+
+
+def run() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        capture = root / "capture"
+        support = root / "supported"
+        unsupported = root / "unsupported"
+        adb = fake(root / "fake-adb", ADB)
+        tp = fake(root / "fake-trace-processor", TP)
+        subprocess.run(
+            [sys.executable, str(ROOT / "capture.py"), "--adb", str(adb), "--serial", "fake",
+             "--seconds", "2", "--lead-seconds", "0", "--warm-command", "echo warm",
+             "--workload-command", "echo workload", "--out", str(capture)],
+            check=True,
+        )
+        assert (capture / "capture.pftrace").read_bytes() == b"fake protobuf capture"
+        meta = json.loads((capture / "capture.json").read_text())
+        assert meta["perfetto_exit"] == 0 and meta["workload_exit"] == 0
+        assert meta["gpu_sources_requested"] == ["gpu.renderstages.mali"]
+        assert meta["gpu_source_selection"] == "discovered"
+        override = root / "override"
+        subprocess.run(
+            [sys.executable, str(ROOT / "capture.py"), "--adb", str(adb), "--serial", "override",
+             "--seconds", "2", "--gpu-source", "gpu.renderstages.adreno", "--out", str(override)],
+            check=True,
+        )
+        assert json.loads((override / "capture.json").read_text())["gpu_source_selection"] == "explicit"
+        base = [sys.executable, str(ROOT / "analyze.py"), "--trace-processor", str(tp)]
+        subprocess.run(
+            [*base, str(capture / "capture.pftrace"), "--out", str(support), "--app", "app.demo",
+             "--rail-uj", "power.rail.demo", "--rail-uj", "power.rail.reset",
+             "--rail-uj", "power.rail.missing"], check=True,
+        )
+        assert read_rows(support, "frames")[0]["sf_display_tokens"] == "2"
+        cpu = {row["process"]: row for row in read_rows(support, "cpu")}
+        assert float(cpu["/system/bin/surfaceflinger"]["scheduled_cpu_ms"]) == 500
+        assert float(cpu["app.demo"]["cpu_ms_per_display_token"]) == 500
+        assert float(read_rows(support, "gpu")[0]["summed_stage_ms"]) == 100
+        energy = {row["rail"]: row for row in read_rows(support, "energy")}
+        assert float(energy["power.rail.demo"]["energy_uj_per_display_token"]) == 150
+        assert energy["power.rail.reset"]["status"] == "counter_reset"
+        assert energy["power.rail.missing"]["status"] == "unavailable"
+        unsupported_trace = root / "unsupported.pftrace"
+        unsupported_trace.write_bytes(b"fake support absent")
+        subprocess.run([*base, str(unsupported_trace), "--out", str(unsupported), "--legacy-cli"], check=True)
+        assert read_rows(unsupported, "frames")[0]["status"] == "unavailable"
+        assert read_rows(unsupported, "gpu")[0]["stage"] == "unavailable"
+        assert read_rows(unsupported, "power-tracks")[0]["track_name"] == "unavailable"
+        assert read_rows(unsupported, "energy")[0]["status"] == "no_rails_selected"
+        print("Capture and analysis smoke tests passed.")
+
+
+if __name__ == "__main__":
+    run()
