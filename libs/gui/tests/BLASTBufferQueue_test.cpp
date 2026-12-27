@@ -21,12 +21,14 @@
 #include <android-base/thread_annotations.h>
 #include <android/gui/BnTransactionReadyCallback.h>
 #include <android/hardware/graphics/common/1.2/types.h>
+#include <binder/Parcel.h>
 #include <gui/AidlUtil.h>
 #include <gui/BufferQueueCore.h>
 #include <gui/BufferQueueProducer.h>
 #include <gui/FrameTimestamps.h>
 #include <gui/IGraphicBufferProducer.h>
 #include <gui/IProducerListener.h>
+#include <gui/LayerState.h>
 #include <gui/Surface.h>
 #include <gui/SurfaceComposerClient.h>
 #include <gui/SyncScreenCaptureListener.h>
@@ -139,6 +141,18 @@ public:
 
 private:
     std::function<void(const Transaction&)> mCallback;
+};
+
+class BLASTBufferQueueTestHelper {
+public:
+    static std::shared_ptr<const BufferData> getBufferData(const Transaction& transaction) {
+        for (const auto& composerState : transaction.mState.mComposerStates) {
+            if (composerState.state.hasBufferChanges()) {
+                return composerState.state.bufferData;
+            }
+        }
+        return nullptr;
+    }
 };
 
 class BLASTBufferQueueHelper {
@@ -514,6 +528,42 @@ TEST_F(BLASTBufferQueueTest, ProducerDisconnect_ClearsStateAndCanReconnect) {
 
     // We expect both dequeues to succeed.
     ASSERT_EQ(OK, err) << "err was " << err;
+}
+
+TEST(BLASTBufferDataTest, BlurOwnershipFlagSurvivesCachedBufferParcel) {
+    BufferData data;
+    data.flags |= BufferData::BufferDataChange::cachedBufferChanged;
+    data.flags |= BufferData::BufferDataChange::blurImmutableBuffer;
+    data.cachedBuffer.id = 73;
+    data.dequeueTime = -1;
+
+    Parcel parcel;
+    ASSERT_EQ(OK, data.writeToParcel(&parcel));
+    parcel.setDataPosition(0);
+
+    BufferData decoded;
+    ASSERT_EQ(OK, decoded.readFromParcel(&parcel));
+    EXPECT_TRUE(decoded.flags.test(BufferData::BufferDataChange::cachedBufferChanged));
+    EXPECT_TRUE(decoded.flags.test(BufferData::BufferDataChange::blurImmutableBuffer));
+    EXPECT_EQ(data.cachedBuffer.id, decoded.cachedBuffer.id);
+}
+
+TEST_F(BLASTBufferQueueTest, OnlyOrdinaryAcquiredBuffersCarryBlurOwnership) {
+    BLASTBufferQueueHelper adapter(mSurfaceControl, mDisplayWidth, mDisplayHeight);
+    sp<IGraphicBufferProducer> producer;
+    setUpProducer(adapter, producer);
+
+    for (bool shared : {false, true}) {
+        ASSERT_EQ(OK, producer->setSharedBufferMode(shared));
+        Transaction transaction;
+        adapter.setSyncTransaction(transaction);
+        queueBuffer(producer, 255, 0, 0, 0);
+
+        const auto bufferData = BLASTBufferQueueTestHelper::getBufferData(transaction);
+        ASSERT_NE(nullptr, bufferData);
+        EXPECT_EQ(!shared, bufferData->flags.test(BufferData::BufferDataChange::blurImmutableBuffer));
+        ASSERT_EQ(OK, transaction.apply());
+    }
 }
 
 TEST_F(BLASTBufferQueueTest, ProducerDisconnect_DoesNotLeakAcquiredBuffers) {

@@ -239,6 +239,9 @@ struct BufferSlot {
     // dequeued to prevent the producer from using a stale cached buffer.
     bool mNeedsReallocation;
 
+    // Buffers imported through attachBuffer may have another owner.
+    bool mAllocatedByBufferQueue = false;
+
 #if COM_ANDROID_GRAPHICS_LIBGUI_FLAGS(BQ_EXTENDEDALLOCATE)
     // The generation id of the additional options that mGraphicBuffer was allocated with
     uint32_t mAdditionalOptionsGenerationId = 0;

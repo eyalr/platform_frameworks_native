@@ -716,6 +716,7 @@ status_t BufferQueueProducer::dequeueBuffer(int* outSlot, sp<android::Fence>* ou
             if (error == NO_ERROR && !mCore->mIsAbandoned) {
                 graphicBuffer->setGenerationNumber(mCore->mGenerationNumber);
                 mSlots[*outSlot].mGraphicBuffer = graphicBuffer;
+                mSlots[*outSlot].mAllocatedByBufferQueue = true;
 #if COM_ANDROID_GRAPHICS_LIBGUI_FLAGS(BQ_EXTENDEDALLOCATE)
                 mSlots[*outSlot].mAdditionalOptionsGenerationId = allocOptionsGenId;
 #endif
@@ -966,6 +967,7 @@ status_t BufferQueueProducer::attachBuffer(int* outSlot,
             *outSlot, returnFlags);
 
     mSlots[*outSlot].mGraphicBuffer = buffer;
+    mSlots[*outSlot].mAllocatedByBufferQueue = false;
     mSlots[*outSlot].mBufferState.attachProducer();
 #if !COM_ANDROID_GRAPHICS_LIBGUI_FLAGS(BQ_GL_FENCE_CLEANUP)
     mSlots[*outSlot].mEglFence = EGL_NO_SYNC_KHR;
@@ -1784,6 +1786,7 @@ void BufferQueueProducer::allocateBuffers(uint32_t width, uint32_t height,
                 auto slot = mCore->mFreeSlots.begin();
                 mCore->clearBufferSlotLocked(*slot); // Clean up the slot first
                 mSlots[*slot].mGraphicBuffer = graphicBuffer;
+                mSlots[*slot].mAllocatedByBufferQueue = true;
                 mSlots[*slot].mFence = Fence::NO_FENCE;
 #if COM_ANDROID_GRAPHICS_LIBGUI_FLAGS(BQ_EXTENDEDALLOCATE)
                 mSlots[*slot].mAdditionalOptionsGenerationId = allocOptionsGenId;

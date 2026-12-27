@@ -67,6 +67,7 @@
 
 namespace android {
 
+class BLASTBufferQueue;
 class HdrCapabilities;
 #if !COM_ANDROID_GRAPHICS_LIBGUI_FLAGS(WB_SURFACECOMPOSER)
 class IGraphicBufferProducer;
@@ -506,7 +507,13 @@ public:
 
     class Transaction : public Parcelable {
     private:
+        friend class BLASTBufferQueue;
         friend class BLASTBufferQueueTestHelper;
+        Transaction& setBufferInternal(const sp<SurfaceControl>&, const sp<GraphicBuffer>&,
+                                       const std::optional<sp<Fence>>&,
+                                       const std::optional<uint64_t>&, uint32_t producerId,
+                                       const ReleaseBufferCallback&, nsecs_t dequeueTime,
+                                       bool immutableUntilRelease);
         static sp<IBinder> sApplyToken;
         static std::mutex sApplyTokenMutex;
         void releaseBufferIfOverwriting(const layer_state_t& state);

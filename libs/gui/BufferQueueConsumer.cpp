@@ -291,6 +291,11 @@ status_t BufferQueueConsumer::acquireBuffer(BufferItem* outBuffer,
         BQ_LOGV("acquireBuffer: acquiring { slot=%d/%" PRIu64 " buffer=%p }",
                 slot, outBuffer->mFrameNumber, outBuffer->mGraphicBuffer->handle);
 
+        // Only an allocated, queued, exclusively acquired slot has ordinary BufferQueue
+        // producer/consumer ownership. In particular, a shared slot can be dequeued
+        // during acquisition even when auto-refresh is off.
+        outBuffer->mImmutableUntilRelease = !outBuffer->mIsStale && outBuffer->mQueuedBuffer &&
+                !mSlots[slot].mBufferState.isShared() && mSlots[slot].mAllocatedByBufferQueue;
         if (!outBuffer->mIsStale) {
             mSlots[slot].mAcquireCalled = true;
             // Don't decrease the queue count if the BufferItem wasn't
@@ -471,6 +476,7 @@ status_t BufferQueueConsumer::attachBuffer(int* outSlot,
         BQ_LOGV("attachBuffer: returning slot %d", *outSlot);
 
         mSlots[*outSlot].mGraphicBuffer = buffer;
+        mSlots[*outSlot].mAllocatedByBufferQueue = false;
         mSlots[*outSlot].mBufferState.attachConsumer();
         mSlots[*outSlot].mNeedsReallocation = true;
         mSlots[*outSlot].mFence = Fence::NO_FENCE;

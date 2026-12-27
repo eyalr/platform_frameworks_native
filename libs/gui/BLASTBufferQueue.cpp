@@ -865,8 +865,8 @@ status_t BLASTBufferQueue::acquireNextBufferLocked(
         }
     }
 
-    t->setBuffer(surfaceControl, buffer, fence, bufferItem.mFrameNumber, mState.producerId,
-                 releaseBufferCallback, dequeueTime);
+    t->setBufferInternal(surfaceControl, buffer, fence, bufferItem.mFrameNumber, mState.producerId,
+                         releaseBufferCallback, dequeueTime, bufferItem.mImmutableUntilRelease);
     t->setDataspace(surfaceControl, static_cast<ui::Dataspace>(bufferItem.mDataSpace));
     t->setHdrMetadata(surfaceControl, bufferItem.mHdrMetadata);
     t->setSurfaceDamageRegion(surfaceControl, bufferItem.mSurfaceDamage);

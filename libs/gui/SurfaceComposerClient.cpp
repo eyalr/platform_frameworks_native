@@ -1836,6 +1836,15 @@ SurfaceComposerClient::Transaction& SurfaceComposerClient::Transaction::setBuffe
         const sp<SurfaceControl>& sc, const sp<GraphicBuffer>& buffer,
         const std::optional<sp<Fence>>& fence, const std::optional<uint64_t>& optFrameNumber,
         uint32_t producerId, const ReleaseBufferCallback& callback, nsecs_t dequeueTime) {
+    return setBufferInternal(sc, buffer, fence, optFrameNumber, producerId, callback, dequeueTime,
+                             /*immutableUntilRelease=*/false);
+}
+
+SurfaceComposerClient::Transaction& SurfaceComposerClient::Transaction::setBufferInternal(
+        const sp<SurfaceControl>& sc, const sp<GraphicBuffer>& buffer,
+        const std::optional<sp<Fence>>& fence, const std::optional<uint64_t>& optFrameNumber,
+        uint32_t producerId, const ReleaseBufferCallback& callback, nsecs_t dequeueTime,
+        bool immutableUntilRelease) {
     layer_state_t* s = getLayerState(sc);
     if (!s) {
         mStatus = BAD_INDEX;
@@ -1851,6 +1860,9 @@ SurfaceComposerClient::Transaction& SurfaceComposerClient::Transaction::setBuffe
         bufferData->frameNumber = frameNumber;
         bufferData->producerId = producerId;
         bufferData->flags |= BufferData::BufferDataChange::frameNumberChanged;
+        if (immutableUntilRelease) {
+            bufferData->flags |= BufferData::BufferDataChange::blurImmutableBuffer;
+        }
         bufferData->dequeueTime = dequeueTime;
         if (fence) {
             bufferData->acquireFence = *fence;

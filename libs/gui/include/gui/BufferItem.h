@@ -139,6 +139,9 @@ class BufferItem : public Flattenable<BufferItem> {
     // been released by the BufferQueue.
     bool mIsStale;
 
+    // Local acquire evidence from BufferQueueConsumer. This is cleared on unflatten.
+    bool mImmutableUntilRelease = false;
+
     // Indicates the API (NATIVE_WINDOW_API_xxx) that queues the buffer.
     int mApi;
 };

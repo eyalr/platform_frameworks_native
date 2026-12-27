@@ -278,6 +278,7 @@ status_t BufferItem::unflatten(
     readAligned(buffer, size, mAutoRefresh);
     readAligned(buffer, size, mQueuedBuffer);
     readAligned(buffer, size, mIsStale);
+    mImmutableUntilRelease = false;
     readAligned(buffer, size, mApi);
 
     return NO_ERROR;

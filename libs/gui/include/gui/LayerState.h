@@ -140,6 +140,8 @@ public:
         fenceChanged = 0x01,
         frameNumberChanged = 0x02,
         cachedBufferChanged = 0x04,
+        // The BLAST BufferQueue acquired a non-shared slot that it allocated.
+        blurImmutableBuffer = 0x08,
     };
 
     sp<GraphicBuffer> buffer;

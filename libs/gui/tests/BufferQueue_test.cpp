@@ -37,6 +37,7 @@
 
 #include <binder/IPCThreadState.h>
 #include <binder/IServiceManager.h>
+#include <binder/Parcel.h>
 #include <binder/ProcessState.h>
 
 #include <utils/String8.h>
@@ -417,6 +418,8 @@ TEST_F(BufferQueueTest, DetachAndReattachOnProducerSide) {
     BufferItem item;
     ASSERT_EQ(OK, mConsumer->acquireBuffer(&item, static_cast<nsecs_t>(0)));
 
+    EXPECT_FALSE(item.mImmutableUntilRelease);
+
     uint32_t* dataOut;
     ASSERT_EQ(OK, item.mGraphicBuffer->lock(GraphicBuffer::USAGE_SW_READ_OFTEN,
             reinterpret_cast<void**>(&dataOut)));
@@ -652,6 +655,7 @@ TEST_F(BufferQueueTest, TestSharedBufferModeWithoutAutoRefresh) {
     testBufferItem(input, item);
     ASSERT_EQ(true, item.mQueuedBuffer);
     ASSERT_EQ(false, item.mAutoRefresh);
+    EXPECT_FALSE(item.mImmutableUntilRelease);
 
     ASSERT_EQ(OK, mConsumer->releaseBuffer(item.mSlot, item.mFrameNumber, Fence::NO_FENCE));
 
@@ -695,6 +699,7 @@ TEST_F(BufferQueueTest, TestSharedBufferModeWithAutoRefresh) {
         testBufferItem(input, item);
         ASSERT_EQ(i == 0, item.mQueuedBuffer);
         ASSERT_EQ(true, item.mAutoRefresh);
+        EXPECT_FALSE(item.mImmutableUntilRelease);
 
         ASSERT_EQ(OK, mConsumer->releaseBuffer(item.mSlot, item.mFrameNumber, Fence::NO_FENCE));
     }
@@ -725,6 +730,7 @@ TEST_F(BufferQueueTest, TestSharedBufferModeWithAutoRefresh) {
         ASSERT_EQ(Fence::NO_FENCE, item.mFence);
         ASSERT_EQ(i == 0, item.mQueuedBuffer);
         ASSERT_EQ(true, item.mAutoRefresh);
+        EXPECT_FALSE(item.mImmutableUntilRelease);
 
         ASSERT_EQ(OK, mConsumer->releaseBuffer(item.mSlot, item.mFrameNumber, Fence::NO_FENCE));
     }
@@ -775,6 +781,7 @@ TEST_F(BufferQueueTest, TestSharedBufferModeUsingAlreadyDequeuedBuffer) {
     testBufferItem(input, item);
     ASSERT_EQ(true, item.mQueuedBuffer);
     ASSERT_EQ(false, item.mAutoRefresh);
+    EXPECT_FALSE(item.mImmutableUntilRelease);
 
     ASSERT_EQ(OK, mConsumer->releaseBuffer(item.mSlot, item.mFrameNumber, Fence::NO_FENCE));
 
@@ -1385,6 +1392,19 @@ TEST_F(BufferQueueTest, TestConsumerAttachProducerListener) {
     ASSERT_EQ(1, pl2->getNumAttached());
 }
 
+TEST(BufferItemTest, ParcelDoesNotCarryLocalBlurOwnership) {
+    BufferItem item;
+    item.mImmutableUntilRelease = true;
+    Parcel parcel;
+    ASSERT_EQ(OK, parcel.write(item));
+    parcel.setDataPosition(0);
+
+    BufferItem decoded;
+    decoded.mImmutableUntilRelease = true;
+    ASSERT_EQ(OK, parcel.read(decoded));
+    EXPECT_FALSE(decoded.mImmutableUntilRelease);
+}
+
 TEST_F(BufferQueueTest, TestStaleBufferHandleSentAfterDisconnect) {
     createBufferQueue();
     sp<MockConsumer> mc(new MockConsumer);
@@ -1413,6 +1433,7 @@ TEST_F(BufferQueueTest, TestStaleBufferHandleSentAfterDisconnect) {
     ASSERT_EQ(OK, mConsumer->acquireBuffer(&item, 0));
     ASSERT_EQ(slot, item.mSlot);
     ASSERT_NE(nullptr, item.mGraphicBuffer.get());
+    EXPECT_TRUE(item.mImmutableUntilRelease);
     ASSERT_EQ(OK, mConsumer->releaseBuffer(item.mSlot, item.mFrameNumber, Fence::NO_FENCE));
 
     // Dequeue and queue the buffer again
@@ -1426,6 +1447,7 @@ TEST_F(BufferQueueTest, TestStaleBufferHandleSentAfterDisconnect) {
     ASSERT_EQ(OK, mConsumer->acquireBuffer(&item, 0));
     ASSERT_EQ(slot, item.mSlot);
     ASSERT_EQ(nullptr, item.mGraphicBuffer.get());
+    EXPECT_TRUE(item.mImmutableUntilRelease);
     ASSERT_EQ(OK, mConsumer->releaseBuffer(item.mSlot, item.mFrameNumber, Fence::NO_FENCE));
 
     // Dequeue and queue the buffer again
@@ -1444,6 +1466,8 @@ TEST_F(BufferQueueTest, TestStaleBufferHandleSentAfterDisconnect) {
     ASSERT_EQ(OK, mConsumer->acquireBuffer(&item, 0));
     ASSERT_EQ(slot, item.mSlot);
     ASSERT_NE(nullptr, item.mGraphicBuffer.get());
+    EXPECT_TRUE(item.mIsStale);
+    EXPECT_FALSE(item.mImmutableUntilRelease);
 }
 
 TEST_F(BufferQueueTest, TestProducerConnectDisconnect) {
