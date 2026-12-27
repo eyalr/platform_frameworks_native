@@ -13,6 +13,11 @@ PROPERTIES = (
     "ro.build.fingerprint", "ro.build.type", "ro.build.version.release",
     "ro.build.version.incremental", "ro.product.model", "ro.soc.model",
     "ro.boot.verifiedbootstate",
+    "debug.renderengine.kawase2_final_lag_sharing",
+    "debug.renderengine.kawase2_reuse_unchanged",
+    "debug.renderengine.kawase2_incremental_blur",
+    "debug.renderengine.kawase2_buffer_reuse",
+    "debug.sf.kawase2_buffer_uids",
 )
 
 
@@ -30,6 +35,7 @@ data_sources {{ config {{
     ftrace_events: "sched/sched_wakeup"
     ftrace_events: "sched/sched_waking"
     ftrace_events: "power/cpu_frequency"
+    atrace_categories: "gfx"
   }}
 }} }}
 data_sources {{ config {{
@@ -81,7 +87,6 @@ def main() -> None:
         (args.out / f"{name}.txt").write_text(output)
         return output
 
-    snapshot("properties", ["shell", "; ".join(f"echo {key}=$(getprop {key})" for key in PROPERTIES)])
     meta = {
         "seconds": args.seconds,
         "lead_seconds": args.lead_seconds,
@@ -95,6 +100,7 @@ def main() -> None:
         subprocess.run([*adb, "shell", args.warm_command], check=True, timeout=600)
     if args.warm_seconds:
         time.sleep(args.warm_seconds)
+    snapshot("properties", ["shell", "; ".join(f"echo {key}=$(getprop {key})" for key in PROPERTIES)])
     snapshot("thermal-before", ["shell", "dumpsys thermalservice"])
     snapshot("battery-before", ["shell", "dumpsys battery"])
 

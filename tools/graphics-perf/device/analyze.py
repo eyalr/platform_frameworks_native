@@ -7,7 +7,7 @@ import re
 import subprocess
 
 ROOT = Path(__file__).resolve().parent
-REPORTS = ("frames", "cpu", "gpu", "power-tracks", "energy", "trace-stats")
+REPORTS = ("frames", "cpu", "gpu", "power-tracks", "energy", "trace-stats", "blur-slices")
 
 
 def sql_string(value: str) -> str:

@@ -1,5 +1,7 @@
 # Android graphics performance experiments
 
+[Buffer-backed blur results and controls](buffer-results.md) cover held app and wallpaper inputs, the producer contract, pixel checks, host measurements and device verification.
+
 [Android 17 battery experiments and results](battery-results.md) covers background reuse, incremental blur, layer history and display refresh policy, with links to the combined candidate and device checks.
 
 These tests target [Android 17 QPR2](https://github.com/aosp-mirror-neo/platform_frameworks_native/commit/593e3052380a5890d9c5fcefcda1e7275f6a2c01). The SurfaceFlinger and initial blur patches are independent. Final-pass sharing builds on the intermediate clipping commit.

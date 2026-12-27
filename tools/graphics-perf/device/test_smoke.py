@@ -18,7 +18,7 @@ elif args == ['shell', 'perfetto --query']:
 elif args[:3] == ['shell', '-T', 'perfetto']:
     config = sys.stdin.read()
     for required in ['linux.ftrace', 'android.surfaceflinger.frametimeline',
-                     'android.power', 'collect_power_rails']:
+                     'android.power', 'collect_power_rails', 'atrace_categories: "gfx"']:
         assert required in config
     assert args[3:] == ['--txt', '-c', '-', '-o', '-']
     expected_gpu = 'gpu.renderstages.adreno' if sys.argv[2] == 'override' else 'gpu.renderstages.mali'
@@ -26,6 +26,13 @@ elif args[:3] == ['shell', '-T', 'perfetto']:
     assert 'name: "gpu.renderstages"' not in config
     time.sleep(0.2)
     sys.stdout.buffer.write(b'fake protobuf capture')
+elif args[0] == 'shell' and 'getprop' in args[1]:
+    for name in ['final_lag_sharing', 'reuse_unchanged', 'incremental_blur', 'buffer_reuse']:
+        key = 'debug.renderengine.kawase2_' + name
+        assert 'getprop ' + key in args[1]
+        print(key + '=true')
+    assert 'getprop debug.sf.kawase2_buffer_uids' in args[1]
+    print('debug.sf.kawase2_buffer_uids=10123,10456')
 else:
     assert args[0] == 'shell'
     print('fake device output')
@@ -40,6 +47,21 @@ CREATE TABLE process(upid,name);
 INSERT INTO process VALUES (1,'/system/bin/surfaceflinger'),(2,'app.demo');
 CREATE TABLE thread(utid,upid);
 INSERT INTO thread VALUES (10,1),(11,2);
+CREATE TABLE thread_track(id,utid);
+INSERT INTO thread_track VALUES (50,10),(51,11);
+CREATE TABLE slice(id,track_id,ts,dur,name,parent_id);
+INSERT INTO slice VALUES
+    (1,50,2000000000,2000000,'BackgroundBlur',NULL),
+    (2,50,2000100000,1000000,'KawaseBlur_ReuseUnchangedLag',1),
+    (3,50,2000200000,100000,'KawaseBlur_ReuseBufferLag',2),
+    (4,50,4000000000,1000000,'KawaseBlur_ReuseUnchangedLag',NULL),
+    (5,50,5000000000,1000000,'KawaseBlur_ShareFinalLagEdge',NULL),
+    (6,51,5000000000,1000000,'KawaseBlur_ReuseBufferLag',NULL),
+    (7,50,9900000000,1000000,'KawaseBlur_ReuseBufferLag',NULL),
+    (8,50,7000000000,-1,'KawaseBlur_ReuseBufferLag',NULL),
+    (9,50,999900000,1000000,'KawaseBlur_ReuseBufferLag',NULL),
+    (10,50,8999900000,1000000,'KawaseBlur_ReuseBufferLag',NULL),
+    (11,50,8400000000,1000000,'KawaseBlur_ReuseBufferLag',NULL);
 CREATE TABLE actual_frame_timeline_slice(display_frame_token,ts,dur,upid,surface_frame_token);
 INSERT INTO actual_frame_timeline_slice VALUES (1,2000000000,1000000000,1,0),
     (2,4000000000,1000000000,1,0),(2,4000000000,900000000,1,0),
@@ -62,7 +84,7 @@ else:
     assert sys.argv[1:5] == ['query', '--format', 'csv', '-f']
     query_path, trace_path = sys.argv[5:]
 if pathlib.Path(trace_path).name == 'unsupported.pftrace':
-    db.executescript('DELETE FROM actual_frame_timeline_slice; DELETE FROM gpu_slice; DELETE FROM counter;')
+    db.executescript('DELETE FROM actual_frame_timeline_slice; DELETE FROM gpu_slice; DELETE FROM counter; DELETE FROM slice;')
 sql = pathlib.Path(query_path).read_text()
 statements = sql.strip().rstrip(';').split(';')
 for stmt in statements[:-1]:
@@ -104,6 +126,10 @@ def run() -> None:
         assert meta["perfetto_exit"] == 0 and meta["workload_exit"] == 0
         assert meta["gpu_sources_requested"] == ["gpu.renderstages.mali"]
         assert meta["gpu_source_selection"] == "discovered"
+        properties = (capture / "properties.txt").read_text().splitlines()
+        assert len([prop for prop in properties if prop.startswith("debug.renderengine.kawase2_")
+                    and prop.endswith("=true")]) == 4
+        assert "debug.sf.kawase2_buffer_uids=10123,10456" in properties
         override = root / "override"
         subprocess.run(
             [sys.executable, str(ROOT / "capture.py"), "--adb", str(adb), "--serial", "override",
@@ -126,6 +152,11 @@ def run() -> None:
         assert float(energy["power.rail.demo"]["energy_uj_per_display_token"]) == 150
         assert energy["power.rail.reset"]["status"] == "counter_reset"
         assert energy["power.rail.missing"]["status"] == "unavailable"
+        slices = {row["marker"]: int(row["slice_count"])
+                  for row in read_rows(support, "blur-slices")}
+        assert slices == {"BackgroundBlur": 1, "KawaseBlur_ShareFinalLagEdge": 1,
+                          "KawaseBlur_ReuseUnchangedLag": 2, "KawaseBlur_ReuseBufferLag": 2,
+                          "derived_solid_only_reuse": 1}
         unsupported_trace = root / "unsupported.pftrace"
         unsupported_trace.write_bytes(b"fake support absent")
         subprocess.run([*base, str(unsupported_trace), "--out", str(unsupported), "--legacy-cli"], check=True)
@@ -133,6 +164,9 @@ def run() -> None:
         assert read_rows(unsupported, "gpu")[0]["stage"] == "unavailable"
         assert read_rows(unsupported, "power-tracks")[0]["track_name"] == "unavailable"
         assert read_rows(unsupported, "energy")[0]["status"] == "no_rails_selected"
+        absent = read_rows(unsupported, "blur-slices")
+        assert len(absent) == 5 and all(row["slice_count"] == "0" and
+                                        row["status"] == "no_matching_slices" for row in absent)
         print("Capture and analysis smoke tests passed.")
 
 
