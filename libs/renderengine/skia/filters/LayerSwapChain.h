@@ -50,6 +50,8 @@ struct LayerSwapChain {
     float mFilterDepth = 0.0f;
     float mStep = 0.0f;
     bool mNeedsPropagation = false;
+    // Captured with the primary pass parameters consumed by asynchronous propagation.
+    bool mClipIntermediates = false;
     bool mInitialChainAcquired = false;
     SkImageInfo mCurrentImageInfos[kMaxSurfaces];
     std::shared_ptr<AutoBackendTexture::LocalRef> mUnprotectedTextures[kMaxSurfaces];

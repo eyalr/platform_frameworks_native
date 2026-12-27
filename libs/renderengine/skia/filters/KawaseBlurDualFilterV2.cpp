@@ -18,6 +18,9 @@
 
 #include "KawaseBlurDualFilterV2.h"
 
+#include <algorithm>
+#include <cstdint>
+
 #include <SkAlphaType.h>
 #include <SkBlendMode.h>
 #include <SkCanvas.h>
@@ -25,6 +28,7 @@
 #include <SkData.h>
 #include <SkImage.h>
 #include <SkImageInfo.h>
+#include <SkM44.h>
 #include <SkPaint.h>
 #include <SkRRect.h>
 #include <SkRect.h>
@@ -134,24 +138,50 @@ KawaseBlurDualFilterV2::KawaseBlurDualFilterV2(RuntimeEffectManager& effectManag
     mUpSampleBlurEffect = effectManager.mKnownEffects[kKawaseBlurDualFilterV2_UpSampleBlurEffect];
 }
 
+// Return an empty rectangle when the full-surface draw is preferable.
+SkIRect KawaseBlurDualFilterV2::getIntermediateClip(const SkImageInfo& logicalOutput,
+                                                   int surfaceWidth, int surfaceHeight) {
+    const int width = logicalOutput.width();
+    const int height = logicalOutput.height();
+    if (width <= 0 || height <= 0 || width > surfaceWidth || height > surfaceHeight) {
+        return SkIRect::MakeEmpty();
+    }
+
+    // Intermediate reads clamp to logical bounds before linear filtering.
+    constexpr int kGuardTexels = 2;
+    const int clipWidth = width + std::min(kGuardTexels, surfaceWidth - width);
+    const int clipHeight = height + std::min(kGuardTexels, surfaceHeight - height);
+    const int64_t fullArea = int64_t{surfaceWidth} * surfaceHeight;
+    const int64_t clipArea = int64_t{clipWidth} * clipHeight;
+
+    // A partial write can incur a load that a full overwrite avoids. Limit
+    // the partial area to half of the backing surface and skip small savings.
+    constexpr int64_t kMinSavedPixels = 256;
+    if (clipArea > fullArea / 2 || fullArea - clipArea < kMinSavedPixels) {
+        return SkIRect::MakeEmpty();
+    }
+    return SkIRect::MakeWH(clipWidth, clipHeight);
+}
+
 void KawaseBlurDualFilterV2::blurInto(const sk_sp<SkSurface>& drawSurface, const int destWidth,
                                       const sk_sp<SkImage>& readImage, const SkIRect& srcRect,
                                       const bool inputEdgesNeedClamp, const float radius,
                                       const float alpha, const sk_sp<SkRuntimeEffect>& blurEffect,
-                                      const char* label) const {
+                                      const char* label, const SkImageInfo* logicalOutput) const {
     const float scale = static_cast<float>(destWidth) / static_cast<float>(srcRect.width());
     SkMatrix blurMatrix = SkMatrix::Scale(scale, scale);
     blurInto(drawSurface,
              readImage->makeShader(SkTileMode::kClamp, SkTileMode::kClamp,
                                    SkSamplingOptions(SkFilterMode::kLinear, SkMipmapMode::kNone)),
-             srcRect, blurMatrix, inputEdgesNeedClamp, radius, alpha, blurEffect, label);
+             srcRect, blurMatrix, inputEdgesNeedClamp, radius, alpha, blurEffect, label,
+             logicalOutput);
 }
 
 void KawaseBlurDualFilterV2::blurInto(const sk_sp<SkSurface>& drawSurface, sk_sp<SkShader> input,
                                       const SkIRect& srcRect, const SkMatrix& srcRectToInputMatrix,
                                       const bool inputEdgesNeedClamp, const float radius,
                                       const float alpha, const sk_sp<SkRuntimeEffect>& blurEffect,
-                                      const char* label) const {
+                                      const char* label, const SkImageInfo* logicalOutput) const {
     // Using preallocated textures that may be larger than the current blur region could lead to
     // bilinear filtering sampling beyond the desired bounds. This is prevented by insetting srcRect
     // slightly more than 0.5 texel (with a tiny epsilon to avoid rounding ambiguity on some
@@ -197,11 +227,21 @@ void KawaseBlurDualFilterV2::blurInto(const sk_sp<SkSurface>& drawSurface, sk_sp
 
     SkiaCapture::OffscreenState captureState;
     SkCanvas* canvas = mCapture.tryOffscreenCapture(drawSurface.get(), &captureState);
-    if (CC_UNLIKELY(mCapture.isCaptureRunning())) {
+    const bool captureRunning = mCapture.isCaptureRunning();
+    if (CC_UNLIKELY(captureRunning)) {
         canvas->drawAnnotation(SkRect::MakeEmpty(), label, nullptr);
     }
 
-    canvas->drawPaint(paint);
+    const SkIRect clip = logicalOutput && !captureRunning
+            ? getIntermediateClip(*logicalOutput, drawSurface->width(), drawSurface->height())
+            : SkIRect::MakeEmpty();
+    if (!clip.isEmpty() && canvas->getLocalToDevice() == SkM44()) {
+        SkAutoCanvasRestore restore(canvas, true);
+        canvas->clipIRect(clip);
+        canvas->drawPaint(paint);
+    } else {
+        canvas->drawPaint(paint);
+    }
 
     mCapture.endOffscreenCapture(&captureState);
 }
@@ -342,6 +382,10 @@ sk_sp<SkImage> KawaseBlurDualFilterV2::generateTemporaryImage(
                             i);
     }
 
+    const bool clipIntermediates = usesPipelinedRendering && isGraphite && !isProtected &&
+            swapChain->mInitialChainAcquired && !targetBlurRect.isEmpty() &&
+            !mCapture.isCaptureRunning() && mEnableIntermediateClipping;
+
     // Start by downscaling and doing the first blur pass
     {
         // For sampling Skia's API expects the inverse of what logically seems appropriate. In this
@@ -355,7 +399,8 @@ sk_sp<SkImage> KawaseBlurDualFilterV2::generateTemporaryImage(
         blurInto(surfaces[0], std::move(sourceShader), targetBlurRect, blurMatrix,
                  usesPreallocatedTextures,
                  0, // unused blur radius. The blur effect hardcodes the radius.
-                 1.0f, mQuarterResDownSampleBlurEffect, "QuarterResDownsample");
+                 1.0f, mQuarterResDownSampleBlurEffect, "QuarterResDownsample",
+                 clipIntermediates ? &imageInfos[0] : nullptr);
     }
 
     // Relocate tracking variables across async barriers. If we are not running asynchronously,
@@ -377,6 +422,7 @@ sk_sp<SkImage> KawaseBlurDualFilterV2::generateTemporaryImage(
         for (int k = 0; k < kMaxSurfaces; ++k) {
             chain.mCurrentImageInfos[k] = imageInfos[k];
         }
+        chain.mClipIntermediates = clipIntermediates;
         chain.mNeedsPropagation = true;
     }
 
@@ -412,6 +458,7 @@ sk_sp<SkImage> KawaseBlurDualFilterV2::generateTemporaryImage(
 void KawaseBlurDualFilterV2::firstFrame(LayerSwapChain* swapChain) {
     if (!swapChain) return;
     swapChain->mInitialChainAcquired = false;
+    swapChain->mClipIntermediates = false;
 }
 
 bool KawaseBlurDualFilterV2::swapChains(LayerSwapChain* swapChain) {
@@ -431,6 +478,8 @@ bool KawaseBlurDualFilterV2::swapChains(LayerSwapChain* swapChain) {
     if (!cascadeNodes[0]) return false;
 
     uint8_t writeId = 4 + chain.mIdx;
+    const bool clipIntermediates = chain.mClipIntermediates && chain.mInitialChainAcquired &&
+            !chain.mCurrentIsProtected;
 
     // Perform the full cascade blur execution asynchronously, completely outside
     // of the critical path.
@@ -438,7 +487,8 @@ bool KawaseBlurDualFilterV2::swapChains(LayerSwapChain* swapChain) {
         if (!cascadeNodes[i] || !cascadeNodes[i + 1]) break;
         blurInto(cascadeNodes[i + 1], chain.mCurrentImageInfos[i + 1].width(),
                  cascadeNodes[i]->makeTemporaryImage(), chain.mCurrentImageInfos[i].bounds(), true,
-                 0, 1.0f, mHalfResDownSampleBlurEffect, "HalfResDownsampleAsync");
+                 0, 1.0f, mHalfResDownSampleBlurEffect, "HalfResDownsampleAsync",
+                 clipIntermediates ? &chain.mCurrentImageInfos[i + 1] : nullptr);
     }
 
     // If filterPasses == 0 (e.g., during fade-out animations to radius 0), neither loop executes.
@@ -478,7 +528,8 @@ bool KawaseBlurDualFilterV2::swapChains(LayerSwapChain* swapChain) {
         blurInto(targetSurface, chain.mCurrentImageInfos[i].width(),
                  cascadeNodes[i + 1]->makeTemporaryImage(),
                  chain.mCurrentImageInfos[i + 1].bounds(), true, chain.mStep, alpha,
-                 mUpSampleBlurEffect, "UpsampleAsync");
+                 mUpSampleBlurEffect, "UpsampleAsync",
+                 clipIntermediates && i > 0 ? &chain.mCurrentImageInfos[i] : nullptr);
     }
 
     chain.mIdx = (chain.mIdx + 1) % 2;

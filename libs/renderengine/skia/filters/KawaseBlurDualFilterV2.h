@@ -30,6 +30,9 @@
 
 namespace android {
 namespace renderengine {
+
+class SkiaRenderEngineBlurTest;
+
 namespace skia {
 
 using android::hardware::graphics::common::V1_2::BufferUsage;
@@ -42,6 +45,8 @@ using android::hardware::graphics::common::V1_2::BufferUsage;
  * in the upsampling passes to produce sufficiently smooth blurs and support animation.
  */
 class KawaseBlurDualFilterV2 : public BlurFilter {
+    friend class ::android::renderengine::SkiaRenderEngineBlurTest;
+
 public:
     static constexpr int kMaxDownscaleSurfaces = 4;
     static constexpr float kInverseInputScale = 1.0f / kInputScale;
@@ -95,15 +100,23 @@ private:
     AutoBackendTexture::CleanupManager& mTextureCleanupMgr;
     const SkiaCapture& mCapture;
 
+    // The device test disables this to render a full-write reference through the same pipeline.
+    bool mEnableIntermediateClipping = true;
+
+    static SkIRect getIntermediateClip(const SkImageInfo& logicalOutput, int surfaceWidth,
+                                       int surfaceHeight);
+
     void blurInto(const sk_sp<SkSurface>& drawSurface, const int destWidth,
                   const sk_sp<SkImage>& readImage, const SkIRect& srcRect,
                   const bool inputEdgesNeedClamp, const float radius, const float alpha,
-                  const sk_sp<SkRuntimeEffect>&, const char* label) const;
+                  const sk_sp<SkRuntimeEffect>&, const char* label,
+                  const SkImageInfo* logicalOutput = nullptr) const;
 
     void blurInto(const sk_sp<SkSurface>& drawSurface, const sk_sp<SkShader> input,
                   const SkIRect& srcRect, const SkMatrix& srcRectToInputMatrix,
                   const bool inputEdgesNeedClamp, const float radius, const float alpha,
-                  const sk_sp<SkRuntimeEffect>&, const char* label) const;
+                  const sk_sp<SkRuntimeEffect>&, const char* label,
+                  const SkImageInfo* logicalOutput = nullptr) const;
 
     void executeCascadeBlur(sk_sp<SkSurface> surfaces[], const SkImageInfo imageInfos[],
                             const int filterPasses, const float filterDepth, const float step,

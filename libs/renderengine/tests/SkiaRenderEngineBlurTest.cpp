@@ -21,7 +21,11 @@
 #include <renderengine/impl/ExternalTexture.h>
 #include <ui/GraphicBuffer.h>
 #include <utils/Timers.h>
+#include <algorithm>
+#include <array>
+#include <cstring>
 #include <memory>
+#include <vector>
 #include "../skia/SkiaRenderEngine.h"
 #include "../skia/filters/KawaseBlurDualFilterV2.h"
 #include "../threaded/RenderEngineThreaded.h"
@@ -47,10 +51,10 @@ protected:
 
         mRE = factory->createRenderEngine(RenderEngine::BlurAlgorithm::KawaseDualFilterV2);
         ASSERT_NE(mRE, nullptr);
-
-        threaded::RenderEngineThreaded* reThreaded =
-                static_cast<threaded::RenderEngineThreaded*>(mRE.get());
+        ASSERT_TRUE(mRE->isThreaded());
+        auto* reThreaded = static_cast<threaded::RenderEngineThreaded*>(mRE.get());
         mSkiaRE = static_cast<SkiaRenderEngine*>(reThreaded->getWrappedRE());
+        ASSERT_NE(mSkiaRE, nullptr);
 
         mBuffer = std::make_shared<
                 impl::ExternalTexture>(sp<GraphicBuffer>::
@@ -88,8 +92,46 @@ protected:
 
     bool isProtected() const { return mSkiaRE->isProtected(); }
 
+    RenderEngine::SkiaBackend activeBackend() const {
+        mRE->getRenderEngineTid();
+        return mSkiaRE->getActiveContext()->getBackend_onlyUseForCriticalWorkarounds();
+    }
+
+    static SkIRect intermediateClip(int width, int height, int surfaceWidth, int surfaceHeight) {
+        return KawaseBlurDualFilterV2::getIntermediateClip(SkImageInfo::MakeN32Premul(width, height),
+                                                           surfaceWidth, surfaceHeight);
+    }
+
+    void drawBlurFrameAndReadPixels(const DisplaySettings& display,
+                                    const std::vector<LayerSettings>& layers, bool clip,
+                                    std::vector<uint8_t>& pixels) {
+        // The render fence can signal before asynchronous propagation has completed recording.
+        // Drain the threaded work queue before changing the per-filter test switch.
+        mRE->getRenderEngineTid();
+        auto* filter = static_cast<KawaseBlurDualFilterV2*>(mSkiaRE->mBlurFilter.get());
+        filter->mEnableIntermediateClipping = clip;
+
+        auto result = mRE->drawLayers(display, layers, mBuffer, base::unique_fd()).get();
+        ASSERT_TRUE(result.ok());
+        ASSERT_EQ(NO_ERROR, result.value()->waitForever("SkiaRenderEngineBlurTest"));
+        mRE->getRenderEngineTid();
+
+        const auto& buffer = mBuffer->getBuffer();
+        void* mapped = nullptr;
+        ASSERT_EQ(NO_ERROR, buffer->lock(GRALLOC_USAGE_SW_READ_OFTEN, &mapped));
+        constexpr size_t kBytesPerPixel = 4;
+        const size_t rowBytes = buffer->getWidth() * kBytesPerPixel;
+        const size_t strideBytes = buffer->getStride() * kBytesPerPixel;
+        pixels.resize(rowBytes * buffer->getHeight());
+        for (size_t y = 0; y < buffer->getHeight(); ++y) {
+            std::memcpy(pixels.data() + y * rowBytes,
+                        static_cast<const uint8_t*>(mapped) + y * strideBytes, rowBytes);
+        }
+        ASSERT_EQ(NO_ERROR, buffer->unlock());
+    }
+
     std::unique_ptr<RenderEngine> mRE;
-    SkiaRenderEngine* mSkiaRE;
+    SkiaRenderEngine* mSkiaRE = nullptr;
     std::shared_ptr<ExternalTexture> mBuffer;
 };
 
@@ -255,6 +297,88 @@ TEST_P(SkiaRenderEngineBlurTest, HappyPathV2DrawingTest) {
     const auto& swapChains = getActiveBlurSwapChains();
     BlurSwapChainKey blurKey("display_main", 101, -1);
     EXPECT_NE(swapChains.find(blurKey), swapChains.end());
+}
+
+TEST_P(SkiaRenderEngineBlurTest, IntermediateClipKeepsGuardAndSkipsSmallOrNearlyFullPasses) {
+    EXPECT_EQ(SkIRect::MakeWH(32, 64), intermediateClip(30, 64, 64, 64));
+    EXPECT_EQ(SkIRect::MakeWH(64, 32), intermediateClip(64, 30, 64, 64));
+    EXPECT_EQ(SkIRect::MakeWH(31, 62), intermediateClip(29, 60, 64, 64));
+    EXPECT_TRUE(intermediateClip(31, 64, 64, 64).isEmpty());
+    EXPECT_TRUE(intermediateClip(64, 64, 64, 64).isEmpty());
+    EXPECT_TRUE(intermediateClip(56, 64, 64, 64).isEmpty());
+    EXPECT_TRUE(intermediateClip(4, 8, 16, 16).isEmpty());
+    EXPECT_TRUE(intermediateClip(0, 8, 64, 64).isEmpty());
+    EXPECT_TRUE(intermediateClip(65, 8, 64, 64).isEmpty());
+}
+
+TEST_P(SkiaRenderEngineBlurTest, ClippedPipelineMatchesFullSurfaceWritesAcrossFrames) {
+    if (GetParam()->skiaBackend() != RenderEngine::SkiaBackend::Graphite) {
+        GTEST_SKIP() << "Intermediate clipping requires Graphite";
+    }
+    ASSERT_EQ(activeBackend(), RenderEngine::SkiaBackend::Graphite);
+
+    DisplaySettings optimizedDisplay;
+    optimizedDisplay.namePlusId = "clipped_blur";
+    optimizedDisplay.physicalDisplay = Rect(0, 0, 128, 256);
+    optimizedDisplay.clip = optimizedDisplay.physicalDisplay;
+    optimizedDisplay.outputDataspace = ui::Dataspace::SRGB;
+    DisplaySettings referenceDisplay = optimizedDisplay;
+    referenceDisplay.namePlusId = "full_surface_blur";
+    const BlurSwapChainKey optimizedKey(optimizedDisplay.namePlusId, std::nullopt, -1);
+    const BlurSwapChainKey referenceKey(referenceDisplay.namePlusId, std::nullopt, -1);
+
+    const std::array colors{half3(1.0f, 0.0f, 0.0f), half3(0.0f, 1.0f, 0.0f),
+                            half3(0.0f, 0.0f, 1.0f), half3(0.0f, 0.0f, 0.0f)};
+    // Radius 30 has a fractional interior upsample. Radius 60 uses all three cascade levels.
+    const std::array radii{60u, 30u, 60u, 17u, 30u, 60u};
+    std::vector<uint8_t> referencePixels;
+    std::vector<uint8_t> optimizedPixels;
+    // Repeat the last input once so the preceding asynchronous write is read back.
+    for (size_t replay = 0; replay <= radii.size(); ++replay) {
+        SCOPED_TRACE(replay);
+        const size_t frame = std::min(replay, radii.size() - 1);
+        const float split = 47.0f + 13.0f * static_cast<float>(frame);
+        LayerSettings background;
+        background.geometry.boundaries = FloatRect(0, 0, 128, 256);
+        background.source.solidColor = colors[frame % colors.size()];
+        background.alpha = 1.0f;
+
+        LayerSettings right = background;
+        right.geometry.boundaries = FloatRect(53, 0, 128, 256);
+        right.source.solidColor = colors[(frame + 1) % colors.size()];
+
+        LayerSettings bottom = background;
+        bottom.geometry.boundaries = FloatRect(0, split, 128, 256);
+        bottom.source.solidColor = colors[(frame + 2) % colors.size()];
+
+        LayerSettings blur;
+        const float inset = static_cast<float>(frame % 3);
+        blur.geometry.boundaries = FloatRect(5 + inset, 7 + inset, 123 - inset, 251 - inset);
+        blur.backgroundBlurRadius = radii[frame];
+        blur.uniqueLayerId = 42;
+        blur.skipContentDraw = true;
+        const std::vector<LayerSettings> layers{background, right, bottom, blur};
+
+        ASSERT_NO_FATAL_FAILURE(
+                drawBlurFrameAndReadPixels(referenceDisplay, layers, false, referencePixels));
+        ASSERT_NO_FATAL_FAILURE(
+                drawBlurFrameAndReadPixels(optimizedDisplay, layers, true, optimizedPixels));
+        EXPECT_EQ(referencePixels, optimizedPixels);
+
+        const auto& chains = getActiveBlurSwapChains();
+        const auto reference = chains.find(referenceKey);
+        const auto optimized = chains.find(optimizedKey);
+        ASSERT_NE(reference, chains.end());
+        ASSERT_NE(optimized, chains.end());
+        EXPECT_TRUE(reference->second->mInitialChainAcquired);
+        EXPECT_TRUE(optimized->second->mInitialChainAcquired);
+        EXPECT_FALSE(reference->second->mNeedsPropagation);
+        EXPECT_FALSE(optimized->second->mNeedsPropagation);
+        EXPECT_EQ(reference->second->mIdx, replay % 2);
+        EXPECT_EQ(optimized->second->mIdx, replay % 2);
+        EXPECT_FALSE(reference->second->mClipIntermediates);
+        EXPECT_EQ(optimized->second->mClipIntermediates, replay != 0);
+    }
 }
 
 TEST_P(SkiaRenderEngineBlurTest, SubRegionsBlurTrackingTest) {
