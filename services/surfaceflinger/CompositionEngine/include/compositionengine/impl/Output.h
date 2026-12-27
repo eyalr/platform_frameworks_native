@@ -16,8 +16,10 @@
 
 #pragma once
 
+#include <chrono>
 #include <ftl/optional.h>
 #include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -32,6 +34,7 @@
 #include <compositionengine/impl/planner/Planner.h>
 #include <renderengine/DisplaySettings.h>
 #include <renderengine/LayerSettings.h>
+#include <utils/Timers.h>
 
 namespace android::compositionengine::impl {
 
@@ -153,6 +156,8 @@ protected:
             std::vector<LayerFE*>& outLayerFEs) override;
     void appendRegionFlashRequests(const Region&, std::vector<LayerFE::LayerSettings>&) override;
     void setExpensiveRenderingExpected(bool enabled) override;
+    void updateExpensiveRenderingHintAfterDraw(bool expensive, bool succeeded, nsecs_t drawStart,
+                                               std::chrono::nanoseconds hold);
     void setHintSessionGpuStart(TimePoint startTime) override;
     void setHintSessionGpuFence(std::unique_ptr<FenceTime>&& gpuFence) override;
     void setHintSessionRequiresRenderEngine(bool requiresRenderEngine) override;
@@ -199,6 +204,7 @@ private:
     std::unique_ptr<planner::Planner> mPlanner;
     std::unique_ptr<HwcAsyncWorker> mHwComposerAsyncWorker;
 
+    std::optional<nsecs_t> mExpensiveRenderingHintHoldStart;
     bool mPredictCompositionStrategy = false;
     bool mOffloadPresent = false;
     bool mRecomposeUnprotected = false;

@@ -1442,6 +1442,7 @@ base::expected<base::unique_fd, status_t> Output::composeSurfaces(
                      : "",
              outputState.usesClientComposition};
     if (!hasClientComposition) {
+        mExpensiveRenderingHintHoldStart.reset();
         setExpensiveRenderingExpected(false);
         return base::unique_fd();
     }
@@ -1477,6 +1478,7 @@ base::expected<base::unique_fd, status_t> Output::composeSurfaces(
                                                    clientCompositionLayers)) {
             SFTRACE_NAME("ClientCompositionCacheHit");
             outputCompositionState.reusedClientComposition = true;
+            mExpensiveRenderingHintHoldStart.reset();
             setExpensiveRenderingExpected(false);
             // b/239944175 pass the fence associated with the buffer.
             return base::unique_fd(std::move(fd));
@@ -1514,6 +1516,10 @@ base::expected<base::unique_fd, status_t> Output::composeSurfaces(
                                .drawLayers(clientCompositionDisplay, clientRenderEngineLayers, tex,
                                            std::move(fd))
                                .get();
+    static const auto kExpensiveRenderingHold = std::chrono::milliseconds(
+            sysprop::SurfaceFlingerProperties::display_update_imminent_timeout_ms().value_or(80));
+    updateExpensiveRenderingHintAfterDraw(expensiveRenderingExpected, fenceResult.has_value(),
+                                          renderEngineStart, kExpensiveRenderingHold);
     if (!fenceResult.has_value()) {
         if (mClientCompositionRequestCache) {
             mClientCompositionRequestCache->remove(tex->getBuffer()->getId());
@@ -1733,6 +1739,29 @@ void Output::appendRegionFlashRequests(
     for (const auto& rect : flashRegion) {
         layerSettings.geometry.boundaries = rect.toFloatRect();
         clientCompositionLayers.push_back(layerSettings);
+    }
+}
+
+void Output::updateExpensiveRenderingHintAfterDraw(bool expensive, bool succeeded, nsecs_t drawStart,
+                                                  std::chrono::nanoseconds hold) {
+    if (hold <= std::chrono::nanoseconds::zero()) {
+        return;
+    }
+    if (expensive) {
+        mExpensiveRenderingHintHoldStart = drawStart;
+        return;
+    }
+    if (!mExpensiveRenderingHintHoldStart) {
+        return;
+    }
+    if (!succeeded) {
+        mExpensiveRenderingHintHoldStart = drawStart;
+        return;
+    }
+    // Keep the hint between nearby expensive draws so periodic effects do not toggle the HAL mode.
+    if (std::chrono::nanoseconds(drawStart - *mExpensiveRenderingHintHoldStart) >= hold) {
+        mExpensiveRenderingHintHoldStart.reset();
+        setExpensiveRenderingExpected(false);
     }
 }
 

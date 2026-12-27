@@ -3646,6 +3646,7 @@ struct OutputComposeSurfacesTest : public testing::Test {
                                                          std::vector<LayerFE*>&));
         MOCK_METHOD2(appendRegionFlashRequests,
                      void(const Region&, std::vector<LayerFE::LayerSettings>&));
+        using impl::Output::updateExpensiveRenderingHintAfterDraw;
         MOCK_METHOD1(setExpensiveRenderingExpected, void(bool));
         MOCK_METHOD(void, setHintSessionGpuStart, (TimePoint startTime), (override));
         MOCK_METHOD(void, setHintSessionGpuFence, (std::unique_ptr<FenceTime> && gpuFence),
@@ -3755,7 +3756,9 @@ const HdrCapabilities OutputComposeSurfacesTest::
                          OutputComposeSurfacesTest::kDefaultMinLuminance};
 
 TEST_F(OutputComposeSurfacesTest, doesNothingButSignalNoExpensiveRenderingIfNoClientComposition) {
+    using namespace std::chrono_literals;
     mOutput.mState.usesClientComposition = false;
+    mOutput.updateExpensiveRenderingHintAfterDraw(true, true, 0, 80ms);
 
     EXPECT_CALL(mRenderEngine, supportsProtectedContent()).WillRepeatedly(Return(false));
     EXPECT_CALL(mRenderEngine, isProtected()).WillRepeatedly(Return(false));
@@ -3763,6 +3766,7 @@ TEST_F(OutputComposeSurfacesTest, doesNothingButSignalNoExpensiveRenderingIfNoCl
     EXPECT_CALL(mOutput, setExpensiveRenderingExpected(false));
 
     verify().execute().expectAFenceWasReturned();
+    mOutput.updateExpensiveRenderingHintAfterDraw(false, true, 100ms / 1ns, 80ms);
 }
 
 TEST_F(OutputComposeSurfacesTest,
@@ -3786,6 +3790,37 @@ TEST_F(OutputComposeSurfacesTest, doesMinimalWorkIfDequeueBufferFailsForClientCo
     EXPECT_CALL(*mRenderSurface, dequeueBuffer(_)).WillOnce(Return(nullptr));
 
     verify().execute().expectNoFenceWasReturned();
+}
+
+TEST_F(OutputComposeSurfacesTest, expiresExpensiveRenderingHintAfterTimeout) {
+    using namespace std::chrono_literals;
+    mOutput.updateExpensiveRenderingHintAfterDraw(true, true, 0, 80ms);
+    mOutput.updateExpensiveRenderingHintAfterDraw(false, true, 79ms / 1ns, 80ms);
+
+    bool released = false;
+    EXPECT_CALL(mOutput, setExpensiveRenderingExpected(false))
+            .WillOnce([&](bool) { released = true; });
+    mOutput.updateExpensiveRenderingHintAfterDraw(false, true, 80ms / 1ns, 80ms);
+    EXPECT_TRUE(released);
+    mOutput.updateExpensiveRenderingHintAfterDraw(false, true, 81ms / 1ns, 80ms);
+}
+
+TEST_F(OutputComposeSurfacesTest, restartsExpensiveRenderingHintHoldAfterFailedDraw) {
+    using namespace std::chrono_literals;
+    mOutput.updateExpensiveRenderingHintAfterDraw(true, true, 0, 80ms);
+    mOutput.updateExpensiveRenderingHintAfterDraw(false, false, 85ms / 1ns, 80ms);
+    mOutput.updateExpensiveRenderingHintAfterDraw(false, true, 164ms / 1ns, 80ms);
+
+    EXPECT_CALL(mOutput, setExpensiveRenderingExpected(false)).Times(1);
+    mOutput.updateExpensiveRenderingHintAfterDraw(false, true, 165ms / 1ns, 80ms);
+}
+
+TEST_F(OutputComposeSurfacesTest, nonpositiveTimeoutKeepsExistingExpensiveRenderingHintPolicy) {
+    using namespace std::chrono_literals;
+    for (const auto hold : {0ms, -1ms}) {
+        mOutput.updateExpensiveRenderingHintAfterDraw(true, true, 0, hold);
+        mOutput.updateExpensiveRenderingHintAfterDraw(false, true, 1s / 1ns, hold);
+    }
 }
 
 TEST_F(OutputComposeSurfacesTest, handlesZeroCompositionRequests) {
