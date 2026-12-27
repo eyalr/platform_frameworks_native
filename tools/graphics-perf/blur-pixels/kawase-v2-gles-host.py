@@ -244,12 +244,13 @@ def filter_params(blur_radius):
 
 class Pipeline:
     def __init__(self, width, height, programs, clipped=False, guard=2, poison=False,
-                 profitable=False):
+                 profitable=False, skip_dense_frame=False):
         side = max(width, height)
         self.nodes = [Surface(max(1, side // scale), max(1, side // scale)) for scale in SCALES]
         self.programs = programs
         self.clipped, self.guard, self.poison = clipped, guard, poison
         self.profitable = profitable
+        self.skip_dense_frame = skip_dense_frame
         self.warm, self.index, self.texels = False, 0, 0
         for i, surface in enumerate(self.nodes):
             surface.clear(self.poison_color(i))
@@ -329,6 +330,12 @@ class Pipeline:
         width, height = bounds[2] - bounds[0], bounds[3] - bounds[1]
         logical = [(max(1, width // scale), max(1, height // scale)) for scale in SCALES]
         scissor = self.clipped and self.warm and allow_clip
+        if scissor and self.skip_dense_frame:
+            backing = self.nodes[0]
+            useful_w, useful_h = logical[0]
+            if (useful_w <= backing.width and useful_h <= backing.height and
+                    useful_w * useful_h > backing.width * backing.height // 2):
+                scissor = False
         self.draw(0, image, bounds, 4.0, (left, top), "quarter",
                   clip=logical[0] if scissor else None)
         passes, depth, step = filter_params(radius)

@@ -1,14 +1,26 @@
 # Android graphics performance experiments
 
-The code in this directory is for testing. The two Android changes are on independent branches based on [Android 17 QPR2](https://github.com/aosp-mirror-neo/platform_frameworks_native/commit/593e3052380a5890d9c5fcefcda1e7275f6a2c01).
+These tests target [Android 17 QPR2](https://github.com/aosp-mirror-neo/platform_frameworks_native/commit/593e3052380a5890d9c5fcefcda1e7275f6a2c01). The SurfaceFlinger and initial blur patches are independent. Final-pass sharing builds on the intermediate clipping commit.
 
 | Subject | Change | Validation |
 | --- | --- | --- |
 | CompositionEngine clean-layer damage | [SurfaceFlinger patch](https://github.com/eyalr/platform_frameworks_native/commit/0cd0f223522e4f139bbb69d1c5cea339f51085f7) | [Host differential and CPU test](surfaceflinger/README.md) and `atest libcompositionengine_test` |
 | Clipping warm Graphite intermediates | [RenderEngine patch](https://github.com/eyalr/platform_frameworks_native/commit/c3bdee8c4ef1413754a8c08f8156e87b78113c0c) | GLES replay below and `atest librenderengine_test` |
+| Sharing saturated final-pass samples | [Opt-in Graphite implementation](https://github.com/eyalr/platform_frameworks_native/tree/perf/kawase-share-final-pass) | [Native tests and setup](blur-final/native-final-lag-sharing.md) and [three-way GLES replay](blur-final/README.md) |
+| Isolated final upsample | [Vulkan replay](vulkan-replay/README.md) | Compare the common eight-tap baseline with either neighboring fragment exchanges or scratch texture reuse |
 | Device profiling | [Perfetto tools](device/README.md) | `python3 device/test_smoke.py` uses fixtures |
 
 For the native tests, apply the relevant commit in a matching Android build. Verify that the Graphite Vulkan test actually runs with `kawase2_off_critical_path` enabled. A skipped case leaves the comparison open. The primary render fence can precede async propagation. Include both submissions in traces.
+
+## Final-pass comparisons
+
+See the [software benchmark results and device limitations](blur-final/results.md).
+
+Use separate checkouts for the validation tools and the Android change. Compare the pinned upstream, the intermediate clipping commit and the final-pass branch with `debug.renderengine.kawase2_final_lag_sharing=true`. The property defaults to false and is read at filter construction. Independently verify which path executes in each capture.
+
+The Android change computes a fully clamped edge once and reuses it through Graphite. The standalone Vulkan program exercises that idea using `--stamp`. It also implements a separate four-tap shader that exchanges samples with its neighbor using subgroup quad operations. The Android code does not inject the standalone SPIR-V into Skia.
+
+The GLES replay measures the full blur cascade. The Vulkan replay isolates its final opaque upsample, for which upstream and the intermediate clipping commit have identical work given the same source. Use `--measure-shared` to time the candidate. Software device timestamps on a CPU renderer cannot measure handset GPU time or energy. For those, use the [device capture tools](device/README.md) on matched hardware and check for GPU and power counters before comparing.
 
 ## Host replay
 
@@ -33,7 +45,7 @@ python3 blur-padding/kawase-v2-lag-tail-lab.py --mode both --pairs 30 --raw tail
 
 The compiler probe uses `libshaderc.so.1` to emit SPIR-V for Vulkan 1.3. It checks static instruction counts across all branches. The NumPy models test sample identities and addition order. Neither executes the shaders on a Vulkan device.
 
-- The half-resolution shader exchanges one sample between neighbors. The final upsample exchanges four only where all eight taps clamp along a common axis for both partners. The other pixels keep the eight-tap path. Two axis choices explain the two sets of four swap instructions. Require complete fragment quads, subgroup basic and quad operations, `shaderQuadControl`, single-sample pixel-rate rendering, uniform source and transform, and explicit LOD 0. Use the ordinary path wherever these prerequisites fail.
+- The original half-resolution shader exchanges one sample between neighbors. The original conditional final shader swaps four values when all eight taps clamp along a common axis. These prototypes use `layout(full_quads)`. The [Vulkan replay](vulkan-replay/README.md) also builds a core-subgroup variant and separate horizontal and vertical shaders for the clamped region. Use the original conditional shader as a timing control.
 - For an opaque final upsample, the GLES padding experiment computes through a constant row and column with a guard and then replicates the saturated edges with nearest texel fetches. The reference is the clipped pipeline. Check the extra pass, attachment writes and color handling on hardware before adoption.
 
 The shaders adapt an idea from [Collaborative Texture Filtering, HPG 2025](https://research.nvidia.com/labs/rtr/publication/akeninemoller2025collaborative/). See also [Vulkan quad control](https://docs.vulkan.org/refpages/latest/refpages/source/VK_KHR_shader_quad_control.html) and [Khronos tile rendering guidance](https://docs.vulkan.org/guide/latest/tile_based_rendering_best_practices.html). Actual performance depends on cache behavior, branch divergence, exchange operations and attachment loads and stores.
