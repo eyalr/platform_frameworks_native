@@ -59,6 +59,9 @@ public:
                                     AutoBackendTexture::CleanupManager& cleanupMgr);
     virtual ~KawaseBlurDualFilterV2() {}
 
+    sk_sp<SkImage> readPipelinedBlur(SkiaGpuContext* context, const DisplaySettings& display,
+                                    const LayerSwapChain& chain) const override;
+
     virtual bool swapChains(LayerSwapChain* swapChain = nullptr) override;
     virtual void firstFrame(LayerSwapChain* swapChain = nullptr) override;
     bool supportsPipelining() const override {

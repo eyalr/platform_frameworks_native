@@ -609,8 +609,25 @@ sk_sp<SkImage> KawaseBlurDualFilterV2::generateTemporaryImage(
     return readyTex;
 }
 
+sk_sp<SkImage> KawaseBlurDualFilterV2::readPipelinedBlur(
+        SkiaGpuContext* context, const DisplaySettings& display,
+        const LayerSwapChain& chain) const {
+    if (!supportsPipelining() || display.skipBlurTracking || chain.mScratchModeOnly ||
+        chain.mCurrentIsProtected || context->supportsProtectedContent() ||
+        context->getBackend_onlyUseForCriticalWorkarounds() !=
+                RenderEngine::SkiaBackend::Graphite ||
+        !chain.mInitialChainAcquired || chain.mNeedsPropagation ||
+        chain.mCurrentOutputDataspace != display.outputDataspace || mCapture.isCaptureRunning()) {
+        return nullptr;
+    }
+    const auto& texture = chain.mUnprotectedTextures[4 + (chain.mIdx + 1) % 2];
+    const auto surface = texture ? texture->getOrCreateSurface(display.outputDataspace) : nullptr;
+    return surface ? surface->makeTemporaryImage() : nullptr;
+}
+
 void KawaseBlurDualFilterV2::firstFrame(LayerSwapChain* swapChain) {
     if (!swapChain) return;
+    swapChain->mBlurSourceHistory.reset();
     swapChain->mInitialChainAcquired = false;
     swapChain->mClipIntermediates = false;
     swapChain->mAllowFinalLagSharing = false;

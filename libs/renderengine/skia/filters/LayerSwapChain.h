@@ -22,6 +22,7 @@
 #include <memory>
 #include <optional>
 #include "../AutoBackendTexture.h"
+#include "BlurSourceHistory.h"
 
 namespace android {
 namespace renderengine {
@@ -39,6 +40,8 @@ static constexpr int kMaxSurfaces = 6;
 // the GPU-intensive downscale/upscale cascade is executed asynchronously.
 // To prevent the compositor from blocking on the current frame's blur execution,
 // LayerSwapChain double-buffers the final blurred output using two "trailing lag" textures.
+struct UnchangedBlurSource;
+
 struct LayerSwapChain {
     // If true, this swap chain is borrowed as a temporary scratch buffer for
     // secondary blurs in multi-blur scenarios. In this mode, pipelined double
@@ -50,6 +53,7 @@ struct LayerSwapChain {
     float mFilterDepth = 0.0f;
     float mStep = 0.0f;
     bool mNeedsPropagation = false;
+    BlurSourceHistory<UnchangedBlurSource> mBlurSourceHistory;
     // Captured with the primary pass parameters consumed by asynchronous propagation.
     bool mClipIntermediates = false;
     bool mAllowFinalLagSharing = false;

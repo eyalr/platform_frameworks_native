@@ -347,6 +347,7 @@ private:
 
     sp<Fence> mLastDrawFence;
     std::unique_ptr<BlurFilter> mBlurFilter = nullptr;
+    bool mEnableUnchangedBlurReuse = false;
 
     // Mutex guarding rendering operations, so that internal state related to
     // rendering that is potentially modified by multiple threads is guaranteed thread-safe.

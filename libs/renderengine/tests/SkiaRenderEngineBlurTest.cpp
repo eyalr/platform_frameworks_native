@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -198,13 +199,15 @@ protected:
 
     void drawBlurFrameAndReadPixels(const DisplaySettings& display,
                                     const std::vector<LayerSettings>& layers, bool clip,
-                                    std::vector<uint8_t>& pixels, bool shareFinalLag = false) {
+                                    std::vector<uint8_t>& pixels, bool shareFinalLag = false,
+                                    bool reuseUnchanged = false) {
         // The render fence can signal before asynchronous propagation has completed recording.
         // Drain the threaded work queue before changing the per-filter test switch.
         mRE->getRenderEngineTid();
         auto* filter = static_cast<KawaseBlurDualFilterV2*>(mSkiaRE->mBlurFilter.get());
         filter->mEnableIntermediateClipping = clip;
         filter->mEnableFinalLagSharing = shareFinalLag;
+        mSkiaRE->mEnableUnchangedBlurReuse = reuseUnchanged;
 
         auto result = mRE->drawLayers(display, layers, mBuffer, base::unique_fd()).get();
         ASSERT_TRUE(result.ok());
@@ -241,7 +244,7 @@ protected:
         const std::array colors{half3(1.0f, 0.0f, 0.0f), half3(0.0f, 1.0f, 0.0f),
                                 half3(0.0f, 0.0f, 1.0f), half3(0.0f, 0.0f, 0.0f)};
         const float split = 47.0f + 13.0f * static_cast<float>(frame);
-        LayerSettings background;
+        LayerSettings background{};
         background.geometry.boundaries = FloatRect(0, 0, 128, 256);
         background.source.solidColor = colors[frame % colors.size()];
         background.alpha = 1.0f;
@@ -254,7 +257,7 @@ protected:
         bottom.geometry.boundaries = FloatRect(0, split, 128, 256);
         bottom.source.solidColor = colors[(frame + 2) % colors.size()];
 
-        LayerSettings blur;
+        LayerSettings blur{};
         const float inset = static_cast<float>(frame % 3);
         blur.geometry.boundaries = FloatRect(5 + inset, 7 + inset, blurRight - inset, 251 - inset);
         blur.backgroundBlurRadius = radius;
@@ -579,6 +582,108 @@ TEST_P(SkiaRenderEngineBlurTest, SharedFinalLagMatchesClippedPipelineAcrossFrame
         ASSERT_NO_FATAL_FAILURE(readLatestLag(ref, referencePixels));
         ASSERT_NO_FATAL_FAILURE(readLatestLag(opt, candidatePixels));
         EXPECT_EQ(referencePixels, candidatePixels);
+    }
+}
+
+TEST_P(SkiaRenderEngineBlurTest, UnchangedWarmLagMatchesTheReferenceAcrossInvalidations) {
+    if (GetParam()->skiaBackend() != RenderEngine::SkiaBackend::Graphite) {
+        GTEST_SKIP() << "Unchanged lag reuse requires Graphite";
+    }
+    ASSERT_EQ(activeBackend(), RenderEngine::SkiaBackend::Graphite);
+
+    using DimmingStage = aidl::android::hardware::graphics::composer3::DimmingStage;
+    struct Frame {
+        uint32_t radius;
+        int background;
+        bool hit;
+        bool offscreen = false;
+        bool multiBlur = false;
+        bool rotated = false;
+        bool dimmed = false;
+    };
+    const Frame frames[] = {
+            {60, 0, false}, // Synchronous prime.
+            {60, 0, false}, // First warm submission.
+            {60, 0, true},
+            {60, 0, true},
+            {60, 1, false}, // The old background must still be displayed inside the blur.
+            {60, 1, true},  // Show the warm result for the changed background.
+            {12, 1, false}, // Fractional final blend.
+            {12, 1, true},
+            {2, 1, false}, // Small radius with composition offscreen.
+            {2, 1, true},
+            {2, 1, false, true}, // Offscreen pass skips tracking.
+            {2, 1, false},
+            {2, 1, true},
+            {60, 1, false, false, true}, // Additional blur uses swap-chain scratch.
+            {60, 1, false},
+            {60, 1, true},
+            {60, 1, false, false, false, true}, // Display orientation changes.
+            {60, 1, true, false, false, true},
+            {60, 1, false, false, false, true, true}, // Foreground controls scene white point.
+            {60, 1, true, false, false, true, true},
+    };
+
+    for (const bool shareFinalLag : {false, true}) {
+        SCOPED_TRACE(shareFinalLag);
+        DisplaySettings reference;
+        reference.namePlusId = shareFinalLag ? "reuse_shared_reference" : "reuse_reference";
+        reference.physicalDisplay = Rect(0, 0, 128, 256);
+        reference.clip = reference.physicalDisplay;
+        reference.outputDataspace = ui::Dataspace::SRGB;
+        reference.targetLuminanceNits = 200.f;
+        reference.dimmingStage = DimmingStage::GAMMA_OETF;
+        DisplaySettings test = reference;
+        test.namePlusId += "_candidate";
+        const BlurSwapChainKey testKey(test.namePlusId, std::nullopt, -1);
+        const BlurSwapChainKey referenceKey(reference.namePlusId, std::nullopt, -1);
+        std::vector<uint8_t> referencePixels, testPixels, priorPixels;
+
+        uint8_t priorSlot = 0;
+        for (size_t i = 0; i < std::size(frames); ++i) {
+            SCOPED_TRACE(i);
+            const auto& frame = frames[i];
+            auto layers = blurReplayLayers(frame.background, frame.radius, 75.0f);
+            LayerSettings foreground{};
+            foreground.geometry.boundaries = FloatRect(0, 0, 13, 13);
+            foreground.alpha = 1.f;
+            foreground.source.solidColor = i % 2 ? half3(1.f, 1.f, 1.f) : half3(0.f, 0.f, 1.f);
+            foreground.whitePointNits = frame.dimmed ? 70.f : -1.f;
+            layers.push_back(foreground);
+            if (frame.multiBlur) {
+                LayerSettings secondary{};
+                secondary.uniqueLayerId = 43;
+                secondary.geometry.boundaries = FloatRect(94, 12, 124, 42);
+                secondary.backgroundBlurRadius = 28;
+                secondary.skipContentDraw = true;
+                layers.push_back(secondary);
+            }
+            test.skipBlurTracking = reference.skipBlurTracking = frame.offscreen;
+            test.orientation = reference.orientation =
+                    frame.rotated ? ui::Transform::ROT_180 : ui::Transform::ROT_0;
+            ASSERT_NO_FATAL_FAILURE(drawBlurFrameAndReadPixels(reference, layers, true,
+                                                              referencePixels, shareFinalLag));
+            ASSERT_NO_FATAL_FAILURE(drawBlurFrameAndReadPixels(test, layers, true, testPixels,
+                                                              shareFinalLag, true));
+            EXPECT_EQ(referencePixels, testPixels);
+            if (!priorPixels.empty() && frame.hit) {
+                EXPECT_NE(priorPixels, testPixels); // Foreground still changes on a hit.
+            }
+            priorPixels = testPixels;
+
+            const auto& chains = getActiveBlurSwapChains();
+            const auto& chain = *chains.at(testKey);
+            if (frame.hit) {
+                EXPECT_EQ(priorSlot, chain.mIdx);
+                ASSERT_NO_FATAL_FAILURE(readLatestLag(*chains.at(referenceKey), referencePixels));
+                ASSERT_NO_FATAL_FAILURE(readLatestLag(chain, testPixels));
+                EXPECT_EQ(referencePixels, testPixels);
+            } else if (i != 0 && !frame.offscreen) {
+                EXPECT_NE(priorSlot, chain.mIdx);
+            }
+            EXPECT_FALSE(chain.mNeedsPropagation);
+            priorSlot = chain.mIdx;
+        }
     }
 }
 
