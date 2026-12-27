@@ -740,7 +740,14 @@ void Output::ensureOutputLayerIfVisible(sp<compositionengine::LayerFE>& layerFE,
         dirty = visibleRegion;
         // as well, as the old visible region
         dirty.orSelf(oldVisibleRegion);
+        dirty.subtractSelf(coverage.aboveOpaqueLayers);
+    } else if (visibleRegion.isRect() && oldVisibleRegion.isRect() &&
+               visibleRegion.getBounds() == oldVisibleRegion.getBounds()) {
+        // When visibility is unchanged, only previously covered pixels are dirty.
+        dirty = visibleRegion & oldCoveredRegion;
     } else {
+        // Both dirty terms are subsets of visibleRegion, which was already
+        // clipped by aboveOpaqueLayers.
         /* compute the exposed region:
          *   the exposed region consists of two components:
          *   1) what's VISIBLE now and was COVERED before
@@ -758,7 +765,6 @@ void Output::ensureOutputLayerIfVisible(sp<compositionengine::LayerFE>& layerFE,
         const Region oldExposed = oldVisibleRegion - oldCoveredRegion;
         dirty = (visibleRegion & oldCoveredRegion) | (newExposed - oldExposed);
     }
-    dirty.subtractSelf(coverage.aboveOpaqueLayers);
 
     // accumulate to the screen dirty region
     coverage.dirtyRegion.orSelf(dirty);
