@@ -31,6 +31,9 @@ elif args[0] == 'shell' and 'getprop' in args[1]:
         key = 'debug.renderengine.kawase2_' + name
         assert 'getprop ' + key in args[1]
         print(key + '=true')
+    key = 'debug.renderengine.kawase2_exact_buffer_reuse'
+    assert 'getprop ' + key in args[1]
+    print(key + '=' + ('' if sys.argv[2] == 'override' else 'true'))
     assert 'getprop debug.sf.kawase2_buffer_uids' in args[1]
     print('debug.sf.kawase2_buffer_uids=10123,10456')
 else:
@@ -79,7 +82,12 @@ INSERT INTO slice VALUES
     (24,51,3200000000,2000000,'ClientCompositionCacheHit',NULL),
     (25,60,3800000000,1000000,'ClientCompositionCacheMiss',NULL),
     (26,50,990000000,20000000,'ClientCompositionCacheHit',NULL),
-    (27,50,9000000000,1000000,'ClientCompositionCacheMiss',NULL);
+    (27,50,9000000000,1000000,'ClientCompositionCacheMiss',NULL),
+    (30,50,2000110000,100000,'KawaseBlur_CompareFinalInput',2),
+    (31,50,5000100000,100000,'KawaseBlur_CompareFinalInput',NULL),
+    (32,51,5000100000,100000,'KawaseBlur_CompareFinalInput',NULL),
+    (33,50,8999900000,1000000,'KawaseBlur_CompareFinalInput',NULL),
+    (34,50,7000000000,-1,'KawaseBlur_CompareFinalInput',NULL);
 CREATE TABLE actual_frame_timeline_slice(display_frame_token,ts,dur,upid,surface_frame_token);
 INSERT INTO actual_frame_timeline_slice VALUES (1,2000000000,1000000000,1,0),
     (2,4000000000,1000000000,1,0),(2,4000000000,900000000,1,0),
@@ -153,7 +161,8 @@ def run() -> None:
         assert meta["gpu_source_selection"] == "discovered"
         properties = (capture / "properties.txt").read_text().splitlines()
         assert len([prop for prop in properties if prop.startswith("debug.renderengine.kawase2_")
-                    and prop.endswith("=true")]) == 4
+                    and prop.endswith("=true")]) == 5
+        assert "debug.renderengine.kawase2_exact_buffer_reuse=true" in properties
         assert "debug.sf.kawase2_buffer_uids=10123,10456" in properties
         override = root / "override"
         subprocess.run(
@@ -162,6 +171,8 @@ def run() -> None:
             check=True,
         )
         assert json.loads((override / "capture.json").read_text())["gpu_source_selection"] == "explicit"
+        assert "debug.renderengine.kawase2_exact_buffer_reuse=" in (
+            override / "properties.txt").read_text().splitlines()
         base = [sys.executable, str(ROOT / "analyze.py"), "--trace-processor", str(tp)]
         subprocess.run(
             [*base, str(capture / "capture.pftrace"), "--out", str(support), "--app", "app.demo",
@@ -181,7 +192,10 @@ def run() -> None:
                   for row in read_rows(support, "blur-slices")}
         assert slices == {"BackgroundBlur": 1, "KawaseBlur_ShareFinalLagEdge": 1,
                           "KawaseBlur_ReuseUnchangedLag": 2, "KawaseBlur_ReuseBufferLag": 2,
-                          "derived_solid_only_reuse": 1}
+                          "derived_solid_only_reuse": 1, "KawaseBlur_CompareFinalInput": 2}
+        attempts = [row for row in read_rows(support, "blur-slices") if row["metric"] == "attempts"]
+        assert attempts == [{"marker": "KawaseBlur_CompareFinalInput", "slice_count": "2",
+                             "status": "observed", "metric": "attempts"}]
         hint = read_rows(support, "expensive-rendering")[0]
         assert hint == {"observed_slices": "4", "complete_slices": "4",
                         "complete_overlap_ms": "625.0", "incomplete_slices": "0",
@@ -210,8 +224,10 @@ def run() -> None:
         assert read_rows(unsupported, "power-tracks")[0]["track_name"] == "unavailable"
         assert read_rows(unsupported, "energy")[0]["status"] == "no_rails_selected"
         absent = read_rows(unsupported, "blur-slices")
-        assert len(absent) == 5 and all(row["slice_count"] == "0" and
+        assert len(absent) == 6 and all(row["slice_count"] == "0" and
                                         row["status"] == "no_matching_slices" for row in absent)
+        assert [row["marker"] for row in absent if row["metric"] == "attempts"] == [
+            "KawaseBlur_CompareFinalInput"]
         assert read_rows(unsupported, "expensive-rendering")[0] == {
             "observed_slices": "0", "complete_slices": "0", "complete_overlap_ms": "",
             "incomplete_slices": "0", "incomplete_elapsed_to_window_end_ms": "",

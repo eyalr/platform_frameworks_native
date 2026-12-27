@@ -17,6 +17,7 @@ PROPERTIES = (
     "debug.renderengine.kawase2_reuse_unchanged",
     "debug.renderengine.kawase2_incremental_blur",
     "debug.renderengine.kawase2_buffer_reuse",
+    "debug.renderengine.kawase2_exact_buffer_reuse",
     "debug.sf.kawase2_buffer_uids",
 )
 

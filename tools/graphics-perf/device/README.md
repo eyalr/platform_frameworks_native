@@ -32,3 +32,11 @@ The kit discovers exact GPU render-stage producer names after warmup, including 
 - First inspect `power-tracks.csv`. For each track independently confirmed cumulative in microjoules, rerun analysis with `--rail-uj 'EXACT_TRACK_NAME'`. Energy deltas cover each track's first-to-last sample interval. The per-token value uses that same interval and remains blank without eligible display tokens. Track-level results include all consumers of the rail.
 
 Run `python3 test_smoke.py` for fake adb and SQL fixture tests. Use a real device and Trace Processor to confirm platform support.
+
+## Automatic buffer comparison
+
+On the Android 17 exact comparison branch, use the default settings for ordinary apps and wallpapers. No sender list or transaction declaration is involved. The saved property `debug.renderengine.kawase2_exact_buffer_reuse` can be empty when using the default. Set it to `false` before starting RenderEngine for a control on the same build.
+
+`KawaseBlur_CompareFinalInput` counts attempts recorded by RenderEngine. Its row in `blur-slices.csv` has metric `attempts`. The final shader selects saved pixels or recalculates them on the GPU. The CPU never reads that decision, so a comparison event cannot establish a hit. `KawaseBlur_ShareFinalLagEdge` counts the separate edge operation, which can occur on the same frame. The older `KawaseBlur_ReuseBufferLag` event belongs to the opt-in protocol and does not measure this new path.
+
+Compare matched builds of QPR2, the composition baseline and the automatic buffer change with foreground animation over a held app, a held wallpaper, a rotating stream and a texture that changes in place. Report completed frame counts and deadline misses with CPU time, attributable GPU duration, and measured energy per interaction. Hold brightness, thermal conditions and refresh rate constant. Record the workload version and build revision with each capture. Verify power-counter units and coverage before using a rail. Missing counters leave energy unmeasured.

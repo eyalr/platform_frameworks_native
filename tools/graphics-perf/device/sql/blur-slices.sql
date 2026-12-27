@@ -3,6 +3,7 @@ WITH markers(name) AS (
          ('KawaseBlur_ShareFinalLagEdge'),
          ('KawaseBlur_ReuseUnchangedLag'),
          ('KawaseBlur_ReuseBufferLag'),
+         ('KawaseBlur_CompareFinalInput'),
          ('derived_solid_only_reuse')
 ),
 sf_slices AS (
@@ -28,7 +29,8 @@ observed AS (
     )
 )
 SELECT m.name AS marker, COUNT(o.name) AS slice_count,
-       CASE WHEN COUNT(o.name) > 0 THEN 'observed' ELSE 'no_matching_slices' END AS status
+       CASE WHEN COUNT(o.name) > 0 THEN 'observed' ELSE 'no_matching_slices' END AS status,
+       CASE WHEN m.name = 'KawaseBlur_CompareFinalInput' THEN 'attempts' ELSE 'slices' END AS metric
 FROM markers m
 LEFT JOIN observed o ON o.name = m.name
 GROUP BY m.name
