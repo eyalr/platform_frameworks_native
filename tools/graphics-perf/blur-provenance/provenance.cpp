@@ -5,10 +5,14 @@
 #include <cstdint>
 #include <cstdlib>
 #include <ctime>
+#include <deque>
 #include <iomanip>
 #include <iostream>
+#include <memory>
 #include <set>
 #include <string_view>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 constexpr uint64_t AHARDWAREBUFFER_USAGE_FRONT_BUFFER = uint64_t{1} << 32;
@@ -170,8 +174,8 @@ namespace composition_cache {
 
 namespace renderengine {
 struct Buffer {
-    const void* buffer = nullptr;
-    const void* fence = nullptr;
+    std::shared_ptr<int> buffer;
+    std::shared_ptr<int> fence;
     bool useTextureFiltering = false;
     int textureTransform = 0;
     bool usePremultipliedAlpha = false;
@@ -198,6 +202,10 @@ struct LayerSettings {
         Buffer buffer;
     } source;
 };
+
+struct DisplaySettings {
+    bool operator==(const DisplaySettings&) const = default;
+};
 } // namespace renderengine
 
 struct LayerFE {
@@ -208,25 +216,33 @@ struct LayerFE {
     };
 };
 
-@REQUEST_CACHE_COMPARISON@
+@REQUEST_CACHE_DECLARATION@
+
+@REQUEST_CACHE_IMPLEMENTATION@
 
 void runRegressions() {
-    LayerFE::LayerSettings settings;
-    settings.source.buffer.buffer = &settings;
-    settings.source.buffer.fence = &settings;
-    settings.source.buffer.blurContentId = 1;
-    auto snapshot = getLayerSettingsSnapshot(settings);
-    check(!snapshot.source.buffer.buffer && !snapshot.source.buffer.fence,
-          "cache snapshot clears buffer and fence pointers");
-    check(layerSettingsAreEqual(snapshot, settings), "identical request hits");
-    settings.source.buffer.blurContentId = 2;
-    check(!layerSettingsAreEqual(snapshot, settings), "new token with repeated identity misses");
-    snapshot = getLayerSettingsSnapshot(settings);
-    check(layerSettingsAreEqual(snapshot, settings), "same replacement token hits");
-    settings.source.buffer.blurContentId = 0;
-    check(!layerSettingsAreEqual(snapshot, settings), "dropping token misses");
-    snapshot = getLayerSettingsSnapshot(settings);
-    check(layerSettingsAreEqual(snapshot, settings), "unchanged ineligible request hits");
+    ClientCompositionRequestCache cache(2);
+    constexpr uint64_t target = 100;
+    const renderengine::DisplaySettings display;
+    std::vector<LayerFE::LayerSettings> layers(1);
+    auto& source = layers[0].source.buffer;
+    source.buffer = std::make_shared<int>(1);
+    source.fence = std::make_shared<int>(2);
+    source.blurContentId = 1;
+    cache.add(target, display, layers);
+    check(source.buffer.use_count() == 1 && source.fence.use_count() == 1,
+          "new cache snapshot releases buffer and fence references");
+    check(cache.exists(target, display, layers), "identical request hits");
+    source.blurContentId = 2;
+    check(!cache.exists(target, display, layers), "new token with repeated identity misses");
+    cache.add(target, display, layers);
+    check(source.buffer.use_count() == 1 && source.fence.use_count() == 1,
+          "replaced cache snapshot releases buffer and fence references");
+    check(cache.exists(target, display, layers), "same replacement token hits");
+    source.blurContentId = 0;
+    check(!cache.exists(target, display, layers), "dropping token misses");
+    cache.add(target, display, layers);
+    check(cache.exists(target, display, layers), "unchanged ineligible request hits");
 }
 
 } // namespace composition_cache

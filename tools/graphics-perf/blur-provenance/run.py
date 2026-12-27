@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Extract and test the Android source predicates with minimal host-side stand-ins."""
+"""Test Android source predicates and the request cache with host-side stand-ins."""
 import argparse
 import os
 from pathlib import Path
@@ -15,8 +15,10 @@ lab = Path(__file__).resolve().parent
 requested = (args.android_source /
              'services/surfaceflinger/FrontEnd/RequestedLayerState.cpp').read_text()
 consumer = (args.android_source / 'libs/gui/BufferQueueConsumer.cpp').read_text()
-request_cache = (args.android_source / 'services/surfaceflinger/CompositionEngine/src/'
-                 'ClientCompositionRequestCache.cpp').read_text()
+composition_engine = args.android_source / 'services/surfaceflinger/CompositionEngine'
+request_cache = (composition_engine / 'src/ClientCompositionRequestCache.cpp').read_text()
+request_cache_header = (composition_engine / 'include/compositionengine/impl/'
+                        'ClientCompositionRequestCache.h').read_text()
 start = requested.index('    if (enableBlurBufferReuse) {')
 end = requested.index('    if (what & (layer_state_t::eAlphaChanged)) {', start)
 decision = requested[start:end].rstrip()
@@ -25,9 +27,13 @@ end = consumer.index(';', start) + 1
 acquire = consumer[start:end].strip()
 test = (lab / 'provenance.cpp').read_text().replace('@REQUESTED_STATE_DECISION@', decision)
 test = test.replace('@QUEUE_ACQUIRE_DECISION@', acquire)
-start = request_cache.index('LayerFE::LayerSettings getLayerSettingsSnapshot(')
-end = request_cache.index('} // namespace', start)
-test = test.replace('@REQUEST_CACHE_COMPARISON@', request_cache[start:end].rstrip())
+start = request_cache_header.index('class ClientCompositionRequestCache {')
+end = request_cache_header.index('\n};', start) + len('\n};')
+test = test.replace('@REQUEST_CACHE_DECLARATION@', request_cache_header[start:end])
+namespace_open = 'namespace android::compositionengine::impl {'
+start = request_cache.index(namespace_open) + len(namespace_open)
+end = request_cache.rindex('} // namespace android::compositionengine::impl')
+test = test.replace('@REQUEST_CACHE_IMPLEMENTATION@', request_cache[start:end].strip())
 uid_header = (args.android_source / 'services/surfaceflinger/BlurBufferReuse.h').read_text()
 start = uid_header.index('inline std::vector<int> parseBlurBufferReuseUids(')
 end = uid_header.index('} // namespace', start)

@@ -15,6 +15,9 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--stamp-harness", type=Path, required=True)
 parser.add_argument("--pairs", type=int, default=48)
 parser.add_argument("--raw", type=Path)
+parser.add_argument("--no-sharing", action="store_true", help="Use intermediate clipping alone")
+parser.add_argument("--reverse-allocation", action="store_true",
+                    help="Allocate timed pipelines in reverse order")
 args = parser.parse_args()
 if args.pairs <= 0 or args.pairs % 6:
     parser.error("--pairs must be a positive multiple of six")
@@ -46,9 +49,20 @@ void main() {
 """
 
 
-class ReusePipeline(stamp.StampPipeline):
-    def __init__(self, width, height, programs, poison=False, fault=None):
+class BranchPipeline(stamp.StampPipeline):
+    def __init__(self, width, height, programs, poison=False):
         super().__init__(width, height, programs, "split", poison=poison)
+
+    def propagate(self):
+        if args.no_sharing:
+            gl.Pipeline.propagate(self)
+        else:
+            super().propagate()
+
+
+class ReusePipeline(BranchPipeline):
+    def __init__(self, width, height, programs, poison=False, fault=None):
+        super().__init__(width, height, programs, poison=poison)
         self.frame_id = 0
         self.ready_key = None
         self.hits = 0
@@ -138,7 +152,7 @@ def replay(programs):
         image = gl.Surface(width, height)
         outputs = [gl.Surface(width, height) for _ in range(3)]
         pipes = (gl.Pipeline(width, height, programs, poison=True),
-                 stamp.StampPipeline(width, height, programs, "split", poison=True),
+                 BranchPipeline(width, height, programs, poison=True),
                  ReusePipeline(width, height, programs, poison=True))
         frames = (
             (main, 0, False, True, False), (main, 0, False, True, False),
@@ -187,7 +201,7 @@ def replay(programs):
 def negative(programs, fault):
     width, height = 123, 401
     image = gl.Surface(width, height)
-    reference = stamp.StampPipeline(width, height, programs, "split", poison=True)
+    reference = BranchPipeline(width, height, programs, poison=True)
     wrong = ReusePipeline(width, height, programs, poison=True, fault=fault)
     frame = (3.25, 1.5, 40, 109, 5) if fault == "prime-ready" else (3.25, 7.5, 90, 179, 12)
     mismatch = False
@@ -224,11 +238,12 @@ def bench(programs, pairs, sink):
     for label, width, height, frame, changing in workloads:
         image = gl.Surface(width, height)
         output = gl.Surface(width, height)
-        pipes = {"upstream": gl.Pipeline(width, height, programs),
-                 "branch": stamp.StampPipeline(width, height, programs, "split"),
-                 "reuse": ReusePipeline(width, height, programs)}
-        orders = tuple(itertools.permutations(pipes))
-        timings = {mode: [] for mode in pipes}
+        factories = {"upstream": gl.Pipeline, "branch": BranchPipeline,
+                     "reuse": ReusePipeline}
+        allocation_order = reversed(factories) if args.reverse_allocation else factories
+        pipes = {mode: factories[mode](width, height, programs) for mode in allocation_order}
+        orders = tuple(itertools.permutations(factories))
+        timings = {mode: [] for mode in factories}
         for number in range(-18, pairs):
             source = number % 4 if changing else 0
             for order, mode in enumerate(orders[number % len(orders)]):
@@ -267,6 +282,8 @@ def bench(programs, pairs, sink):
         gl.gl_check()
 
 
+print(f"Final lag sharing: {'off' if args.no_sharing else 'on'}, timed allocation: "
+      f"{'reverse' if args.reverse_allocation else 'forward'}", flush=True)
 programs = make_programs()
 replay(programs)
 negative(programs, "ignore-source")

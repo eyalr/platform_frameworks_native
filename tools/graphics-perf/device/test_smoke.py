@@ -49,6 +49,8 @@ CREATE TABLE thread(utid,upid);
 INSERT INTO thread VALUES (10,1),(11,2);
 CREATE TABLE thread_track(id,utid);
 INSERT INTO thread_track VALUES (50,10),(51,11);
+CREATE TABLE process_track(id,upid);
+INSERT INTO process_track VALUES (60,1),(61,2);
 CREATE TABLE slice(id,track_id,ts,dur,name,parent_id);
 INSERT INTO slice VALUES
     (1,50,2000000000,2000000,'BackgroundBlur',NULL),
@@ -61,7 +63,23 @@ INSERT INTO slice VALUES
     (8,50,7000000000,-1,'KawaseBlur_ReuseBufferLag',NULL),
     (9,50,999900000,1000000,'KawaseBlur_ReuseBufferLag',NULL),
     (10,50,8999900000,1000000,'KawaseBlur_ReuseBufferLag',NULL),
-    (11,50,8400000000,1000000,'KawaseBlur_ReuseBufferLag',NULL);
+    (11,50,8400000000,1000000,'KawaseBlur_ReuseBufferLag',NULL),
+    (12,60,500000000,750000000,'ExpensiveRendering',NULL),
+    (13,60,3000000000,125000000,'ExpensiveRendering',NULL),
+    (14,60,8750000000,500000000,'ExpensiveRendering',NULL),
+    (15,61,2000000000,100000000,'ExpensiveRendering',NULL),
+    (16,50,2000000000,100000000,'ExpensiveRendering',NULL),
+    (17,60,9500000000,-1,'ExpensiveRendering',NULL),
+    (18,60,100000000,300000000,'ExpensiveRendering',NULL),
+    (19,60,1000000000,0,'ExpensiveRendering',NULL),
+    (20,50,2100000000,25000000,'ClientCompositionCacheHit',NULL),
+    (21,50,8900000000,500000000,'ClientCompositionCacheHit',NULL),
+    (22,50,3200000000,0,'ClientCompositionCacheMiss',NULL),
+    (23,50,4400000000,-1,'ClientCompositionCacheMiss',NULL),
+    (24,51,3200000000,2000000,'ClientCompositionCacheHit',NULL),
+    (25,60,3800000000,1000000,'ClientCompositionCacheMiss',NULL),
+    (26,50,990000000,20000000,'ClientCompositionCacheHit',NULL),
+    (27,50,9000000000,1000000,'ClientCompositionCacheMiss',NULL);
 CREATE TABLE actual_frame_timeline_slice(display_frame_token,ts,dur,upid,surface_frame_token);
 INSERT INTO actual_frame_timeline_slice VALUES (1,2000000000,1000000000,1,0),
     (2,4000000000,1000000000,1,0),(2,4000000000,900000000,1,0),
@@ -85,6 +103,13 @@ else:
     query_path, trace_path = sys.argv[5:]
 if pathlib.Path(trace_path).name == 'unsupported.pftrace':
     db.executescript('DELETE FROM actual_frame_timeline_slice; DELETE FROM gpu_slice; DELETE FROM counter; DELETE FROM slice;')
+elif pathlib.Path(trace_path).name == 'incomplete.pftrace':
+    db.executescript('''
+        DELETE FROM slice WHERE name = 'ExpensiveRendering';
+        INSERT INTO slice VALUES
+            (28,60,500000000,-1,'ExpensiveRendering',NULL),
+            (29,61,4000000000,-1,'ExpensiveRendering',NULL);
+    ''')
 sql = pathlib.Path(query_path).read_text()
 statements = sql.strip().rstrip(';').split(';')
 for stmt in statements[:-1]:
@@ -157,6 +182,26 @@ def run() -> None:
         assert slices == {"BackgroundBlur": 1, "KawaseBlur_ShareFinalLagEdge": 1,
                           "KawaseBlur_ReuseUnchangedLag": 2, "KawaseBlur_ReuseBufferLag": 2,
                           "derived_solid_only_reuse": 1}
+        hint = read_rows(support, "expensive-rendering")[0]
+        assert hint == {"observed_slices": "4", "complete_slices": "4",
+                        "complete_overlap_ms": "625.0", "incomplete_slices": "0",
+                        "incomplete_elapsed_to_window_end_ms": "", "status": "observed"}
+        cache = {row["marker"]: row for row in read_rows(support, "client-composition-cache")}
+        assert cache == {
+            "ClientCompositionCacheHit": {"marker": "ClientCompositionCacheHit",
+                                          "slice_count": "2", "status": "observed"},
+            "ClientCompositionCacheMiss": {"marker": "ClientCompositionCacheMiss",
+                                           "slice_count": "2", "status": "observed"},
+        }
+        incomplete_trace = root / "incomplete.pftrace"
+        incomplete_trace.write_bytes(b"fake unmatched begin marker")
+        incomplete = root / "incomplete"
+        subprocess.run([*base, str(incomplete_trace), "--out", str(incomplete)], check=True)
+        assert read_rows(incomplete, "expensive-rendering")[0] == {
+            "observed_slices": "1", "complete_slices": "0", "complete_overlap_ms": "",
+            "incomplete_slices": "1", "incomplete_elapsed_to_window_end_ms": "8000.0",
+            "status": "observed",
+        }
         unsupported_trace = root / "unsupported.pftrace"
         unsupported_trace.write_bytes(b"fake support absent")
         subprocess.run([*base, str(unsupported_trace), "--out", str(unsupported), "--legacy-cli"], check=True)
@@ -167,6 +212,13 @@ def run() -> None:
         absent = read_rows(unsupported, "blur-slices")
         assert len(absent) == 5 and all(row["slice_count"] == "0" and
                                         row["status"] == "no_matching_slices" for row in absent)
+        assert read_rows(unsupported, "expensive-rendering")[0] == {
+            "observed_slices": "0", "complete_slices": "0", "complete_overlap_ms": "",
+            "incomplete_slices": "0", "incomplete_elapsed_to_window_end_ms": "",
+            "status": "no_matching_slices",
+        }
+        assert all(row["slice_count"] == "0" and row["status"] == "no_matching_slices"
+                   for row in read_rows(unsupported, "client-composition-cache"))
         print("Capture and analysis smoke tests passed.")
 
 
