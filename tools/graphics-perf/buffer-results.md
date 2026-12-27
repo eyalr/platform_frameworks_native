@@ -1,5 +1,7 @@
 # Android 17 blur reuse for app and wallpaper buffers
 
+**Version note.** This page describes the earlier trusted-producer experiment. The [new RenderEngine branch](exact-buffer-results.md) compares actual GPU inputs without an app declaration or UID list.
+
 The [buffer reuse branch](https://github.com/eyalr/platform_frameworks_native/tree/perf/kawase-buffer-reuse) extends the [previous combined work](https://github.com/eyalr/platform_frameworks_native/commit/d68ddee9a967d78f814782004d08db6e124f4354). The [Android 17 QPR2 control](https://github.com/aosp-mirror-neo/platform_frameworks_native/commit/593e3052380a5890d9c5fcefcda1e7275f6a2c01) and previous branch remain available for comparison. The new experiment defaults off.
 
 The useful case is foreground motion above a held app or wallpaper texture. RenderEngine still draws the current scene, honors the normal fence path and presents the ready lag. On a confirmed hit it can skip the input downsample, asynchronous blur work, lag write and rotation. The next changed frame follows the ordinary lag schedule. A continuously resubmitting app gets no reuse hits.
