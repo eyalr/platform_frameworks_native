@@ -15,6 +15,8 @@
  */
 
 #include <algorithm>
+#include <tuple>
+#include <utility>
 
 #include <compositionengine/impl/ClientCompositionRequestCache.h>
 #include <renderengine/DisplaySettings.h>
@@ -23,13 +25,6 @@
 namespace android::compositionengine::impl {
 
 namespace {
-LayerFE::LayerSettings getLayerSettingsSnapshot(const LayerFE::LayerSettings& settings) {
-    LayerFE::LayerSettings snapshot = settings;
-    snapshot.source.buffer.buffer = nullptr;
-    snapshot.source.buffer.fence = nullptr;
-    return snapshot;
-}
-
 inline bool equalIgnoringSource(const renderengine::LayerSettings& lhs,
                                 const renderengine::LayerSettings& rhs) {
     return lhs.geometry == rhs.geometry && lhs.alpha == rhs.alpha &&
@@ -72,11 +67,19 @@ bool layerSettingsAreEqual(const LayerFE::LayerSettings& lhs, const LayerFE::Lay
 
 ClientCompositionRequestCache::ClientCompositionRequest::ClientCompositionRequest(
         const renderengine::DisplaySettings& initDisplay,
-        const std::vector<LayerFE::LayerSettings>& initLayerSettings)
-      : display(initDisplay) {
-    layerSettings.reserve(initLayerSettings.size());
-    for (const LayerFE::LayerSettings& settings : initLayerSettings) {
-        layerSettings.push_back(getLayerSettingsSnapshot(settings));
+        const std::vector<LayerFE::LayerSettings>& initLayerSettings) {
+    update(initDisplay, initLayerSettings);
+}
+
+void ClientCompositionRequestCache::ClientCompositionRequest::update(
+        const renderengine::DisplaySettings& newDisplay,
+        const std::vector<LayerFE::LayerSettings>& newLayerSettings) {
+    display = newDisplay;
+    layerSettings = newLayerSettings;
+    // The snapshot must not extend the lifetime of the input buffers or their fences.
+    for (auto& settings : layerSettings) {
+        settings.source.buffer.buffer = nullptr;
+        settings.source.buffer.fence = nullptr;
     }
 }
 
@@ -102,10 +105,9 @@ bool ClientCompositionRequestCache::exists(
 void ClientCompositionRequestCache::add(uint64_t bufferId,
                                         const renderengine::DisplaySettings& display,
                                         const std::vector<LayerFE::LayerSettings>& layerSettings) {
-    const ClientCompositionRequest request(display, layerSettings);
     for (auto& [cachedBufferId, cachedRequest] : mCache) {
         if (cachedBufferId == bufferId) {
-            cachedRequest = std::move(request);
+            cachedRequest.update(display, layerSettings);
             return;
         }
     }
@@ -114,7 +116,8 @@ void ClientCompositionRequestCache::add(uint64_t bufferId,
         mCache.pop_front();
     }
 
-    mCache.emplace_back(bufferId, std::move(request));
+    mCache.emplace_back(std::piecewise_construct, std::forward_as_tuple(bufferId),
+                        std::forward_as_tuple(display, layerSettings));
 }
 
 void ClientCompositionRequestCache::remove(uint64_t bufferId) {
