@@ -1894,6 +1894,70 @@ TEST_F(OutputEnsureOutputLayerIfVisibleTest,
     EXPECT_THAT(mLayer.outputLayerState.outputSpaceVisibleRegion, RegionEq(kRegionClipped));
 }
 
+TEST_F(OutputEnsureOutputLayerIfVisibleTest,
+       damagesPreviouslyCoveredPartOfUnchangedCleanRectangle) {
+    mLayer.layerFEState.contentDirty = false;
+    const Region visible(Rect(25, 0, 100, 200));
+    const Region opaqueAbove(Rect(0, 0, 25, 200));
+    const Rect previousTranslucentCoverage(25, 0, 50, 200);
+    const Rect currentTranslucentCoverage(75, 0, 100, 200);
+
+    mLayer.outputLayerState.visibleRegion = visible;
+    mLayer.outputLayerState.coveredRegion = opaqueAbove.merge(previousTranslucentCoverage);
+    mCoverageState.aboveOpaqueLayers = opaqueAbove;
+    mCoverageState.aboveCoveredLayers = opaqueAbove.merge(currentTranslucentCoverage);
+
+    EXPECT_CALL(mOutput, ensureOutputLayer(Eq(0u), Eq(mLayer.layerFE)))
+            .WillOnce(Return(&mLayer.outputLayer));
+
+    ensureOutputLayerIfVisible();
+
+    EXPECT_THAT(mCoverageState.dirtyRegion, RegionEq(Region(previousTranslucentCoverage)));
+    EXPECT_THAT(mLayer.outputLayerState.visibleRegion, RegionEq(visible));
+    EXPECT_THAT(mLayer.outputLayerState.coveredRegion,
+                RegionEq(opaqueAbove.merge(currentTranslucentCoverage)));
+}
+
+TEST_F(OutputEnsureOutputLayerIfVisibleTest, excludesNewOpaqueHoleFromCleanLayerDamage) {
+    mLayer.layerFEState.contentDirty = false;
+    mLayer.outputLayerState.visibleRegion = kFullBoundsNoRotation;
+    mLayer.outputLayerState.coveredRegion = Region(Rect(0, 80, 100, 120));
+    const Rect opaqueHole(25, 50, 75, 150);
+    mCoverageState.aboveOpaqueLayers = Region(opaqueHole);
+    mCoverageState.aboveCoveredLayers = Region(opaqueHole);
+
+    EXPECT_CALL(mOutput, ensureOutputLayer(Eq(0u), Eq(mLayer.layerFE)))
+            .WillOnce(Return(&mLayer.outputLayer));
+
+    ensureOutputLayerIfVisible();
+
+    const Region expectedDirty = Region(Rect(0, 80, 25, 120)).merge(Rect(75, 80, 100, 120));
+    EXPECT_THAT(mCoverageState.dirtyRegion, RegionEq(expectedDirty));
+    EXPECT_THAT(mLayer.outputLayerState.visibleRegion,
+                RegionEq(kFullBoundsNoRotation.subtract(opaqueHole)));
+}
+
+TEST_F(OutputEnsureOutputLayerIfVisibleTest, excludesOpaqueCoverageFromMovedDirtyLayerDamage) {
+    ui::Transform translate;
+    translate.set(100.0f, 0.0f);
+    mLayer.layerFEState.geomLayerTransform = translate;
+    mLayer.layerFEState.contentDirty = true;
+    mLayer.outputLayerState.visibleRegion = kFullBoundsNoRotation;
+    mLayer.outputLayerState.coveredRegion = kEmptyRegion;
+    const Region opaqueAbove(Rect(25, 0, 75, 200));
+    mCoverageState.aboveOpaqueLayers = opaqueAbove;
+    mCoverageState.aboveCoveredLayers = opaqueAbove;
+
+    EXPECT_CALL(mOutput, ensureOutputLayer(Eq(0u), Eq(mLayer.layerFE)))
+            .WillOnce(Return(&mLayer.outputLayer));
+
+    ensureOutputLayerIfVisible();
+
+    const Region expectedDirty = Region(Rect(0, 0, 25, 200)).merge(Rect(75, 0, 200, 200));
+    EXPECT_THAT(mCoverageState.dirtyRegion, RegionEq(expectedDirty));
+    EXPECT_THAT(mLayer.outputLayerState.visibleRegion, RegionEq(Region(Rect(100, 0, 200, 200))));
+}
+
 TEST_F(OutputEnsureOutputLayerIfVisibleTest, coverageAccumulatesTest) {
     mLayer.layerFEState.isOpaque = false;
     mLayer.layerFEState.contentDirty = true;

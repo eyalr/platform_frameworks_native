@@ -220,6 +220,9 @@ void RequestedLayerState::merge(const ResolvedComposerState& resolvedComposerSta
     if (clientState.what & layer_state_t::eBufferChanged) {
         externalTexture = resolvedComposerState.externalTexture;
         const bool hasBuffer = externalTexture != nullptr;
+        // The diff can omit surface damage supplied with a buffer when the region repeats.
+        hasExplicitBufferDamage = hasBuffer &&
+                (clientState.what & layer_state_t::eSurfaceDamageRegionChanged);
         if (hasBuffer || hasBuffer != hadBuffer) {
             changes |= RequestedLayerState::Changes::Buffer;
             uint32_t newBufferWidth, newBufferHeight;
@@ -268,6 +271,10 @@ void RequestedLayerState::merge(const ResolvedComposerState& resolvedComposerSta
             changes |= RequestedLayerState::Changes::Visibility |
                     RequestedLayerState::Changes::VisibleRegion;
         }
+    } else if (hasExplicitBufferDamage &&
+               (clientState.what & (layer_state_t::eRenderCommandBufferFrameIdChanged |
+                                    layer_state_t::eSurfaceDamageRegionChanged))) {
+        hasExplicitBufferDamage = false;
     }
 
     if (clientState.what & layer_state_t::eSidebandStreamChanged) {
@@ -773,6 +780,7 @@ bool RequestedLayerState::hasSomethingToDraw() const {
 }
 
 void RequestedLayerState::clearChanges() {
+    hasExplicitBufferDamage = false;
     what.reset();
     changes.clear();
 }

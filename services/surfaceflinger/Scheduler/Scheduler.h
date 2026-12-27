@@ -310,6 +310,8 @@ public:
     void deregisterLayer(Layer*);
     void onLayerDestroyed(Layer*) EXCLUDES(mChoreographerLock);
 
+    static bool isSmallDamageRefreshFallbackEnabled();
+
     // Detects content using layer history, and selects a matching refresh rate.
     void chooseRefreshRateForContent(const surfaceflinger::frontend::LayerHierarchy*,
                                      bool updateAttachedChoreographer) EXCLUDES(mDisplayLock);
@@ -526,6 +528,11 @@ private:
     DisplayModeChoiceMap chooseDisplayModes() const
             REQUIRES(mPolicyLock, mDisplayLock, kMainThreadContext);
 
+    bool canUseSmallDamageFallbackLocked() const REQUIRES(mDisplayLock, kMainThreadContext);
+    const LayerHistory::Summary& contentRequirementsForModeSelectionLocked(
+            LayerHistory::Summary& filtered) const
+            REQUIRES(mPolicyLock, mDisplayLock, kMainThreadContext);
+
     GlobalSignals makeGlobalSignals(DisplayIdVariant) const REQUIRES(mPolicyLock);
 
     bool updateFrameRateOverridesLocked(GlobalSignals, Fps displayRefreshRate)
@@ -571,6 +578,7 @@ private:
 
     // Returns true if any powered on display is capable of switching modes.
     bool canAnySelectorSwitch() const EXCLUDES(mDisplayLock);
+    bool canAnySelectorSwitchLocked() const REQUIRES(mDisplayLock, kMainThreadContext);
 
     std::unique_ptr<EventThread> mEventThread;
 

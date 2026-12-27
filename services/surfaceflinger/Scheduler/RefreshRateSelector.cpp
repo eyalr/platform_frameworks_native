@@ -35,6 +35,7 @@
 #include <ftl/enum.h>
 #include <ftl/fake_guard.h>
 #include <ftl/match.h>
+#include <ftl/small_vector.h>
 #include <ftl/unit.h>
 #include <scheduler/FrameRateMode.h>
 
@@ -633,13 +634,14 @@ auto RefreshRateSelector::getRankedFrameRates(const std::vector<LayerRequirement
     return mGetRankedFrameRatesCache->result;
 }
 
-using LayerRequirementPtrs = std::vector<const RefreshRateSelector::LayerRequirement*>;
-using PerUidLayerRequirements = std::unordered_map<uid_t, LayerRequirementPtrs>;
+using LayerRequirementPtr = const RefreshRateSelector::LayerRequirement*;
+using LayerRequirementPtrs = ftl::SmallVector<LayerRequirementPtr, 4>;
+using PerUidLayerRequirements = std::unordered_map<uid_t, std::vector<LayerRequirementPtr>>;
 
 PerUidLayerRequirements groupLayersByUid(const LayerRequirementPtrs& layers) {
     PerUidLayerRequirements layersByUid;
     for (const auto& layer : layers) {
-        const auto it = layersByUid.emplace(layer->ownerUid, LayerRequirementPtrs()).first;
+        const auto it = layersByUid.try_emplace(layer->ownerUid).first;
         auto& layersWithSameUid = it->second;
         layersWithSameUid.push_back(layer);
     }
@@ -648,11 +650,18 @@ PerUidLayerRequirements groupLayersByUid(const LayerRequirementPtrs& layers) {
 
 LayerRequirementPtrs filterLayersForOutput(
         const std::vector<RefreshRateSelector::LayerRequirement>& layers,
-        LayerFilter outputFilter) {
+        LayerFilter outputFilter, bool* preferLowerRefreshIfNoVotes = nullptr) {
     const bool allowArbitraryFollowerRates =
             FlagManager::getInstance().follower_arbitrary_refresh_rate_selection_combined();
     LayerRequirementPtrs filteredLayers;
     for (const auto& layer : layers) {
+        if (layer.preferLowerRefreshIfNoVotes) {
+            if (preferLowerRefreshIfNoVotes &&
+                outputFilter.layerStack == layer.layerFilter.layerStack) {
+                *preferLowerRefreshIfNoVotes = true;
+            }
+            continue;
+        }
         if (!allowArbitraryFollowerRates ||
             outputFilter.layerStack == layer.layerFilter.layerStack) {
             filteredLayers.push_back(&layer);
@@ -668,7 +677,9 @@ auto RefreshRateSelector::getRankedFrameRatesLocked(const std::vector<LayerRequi
     using namespace fps_approx_ops;
     SFTRACE_CALL();
 
-    const LayerRequirementPtrs layers = filterLayersForOutput(allLayers, mLayerFilter);
+    bool preferLowerRefreshIfNoVotes = false;
+    const LayerRequirementPtrs layers =
+            filterLayersForOutput(allLayers, mLayerFilter, &preferLowerRefreshIfNoVotes);
     ALOGV("%s: %zu allLayers, %zu layers", __func__, allLayers.size(), layers.size());
 
     const auto& activeMode = *getActiveModeLocked().modePtr;
@@ -695,10 +706,10 @@ auto RefreshRateSelector::getRankedFrameRatesLocked(const std::vector<LayerRequi
     // Keep the display at max frame rate for the duration of powering on the display.
     if (signals.powerOnImminent) {
         ALOGV("Power On Imminent");
-        const auto ranking = rankFrameRates(activeMode.getGroup(), RefreshRateOrder::Descending);
+        auto ranking = rankFrameRates(activeMode.getGroup(), RefreshRateOrder::Descending);
         SFTRACE_FORMAT_INSTANT("%s (Power On Imminent)",
                                to_string(ranking.front().frameRateMode.fps).c_str());
-        return {ranking, GlobalSignals{.powerOnImminent = true}};
+        return {std::move(ranking), GlobalSignals{.powerOnImminent = true}};
     }
 
     // A method for UI Toolkit to send the touch signal via "HighHint" category vote,
@@ -817,10 +828,10 @@ auto RefreshRateSelector::getRankedFrameRatesLocked(const std::vector<LayerRequi
     // selected a refresh rate to see if we should apply touch boost.
     if (signals.touch && !hasExplicitVoteLayers) {
         ALOGV("Touch Boost");
-        const auto ranking = rankFrameRates(anchorGroup, RefreshRateOrder::Descending);
+        auto ranking = rankFrameRates(anchorGroup, RefreshRateOrder::Descending);
         SFTRACE_FORMAT_INSTANT("%s (Touch Boost)",
                                to_string(ranking.front().frameRateMode.fps).c_str());
-        return {ranking, GlobalSignals{.touch = true}};
+        return {std::move(ranking), GlobalSignals{.touch = true}};
     }
 
     // If the primary range consists of a single refresh rate then we can only
@@ -829,17 +840,35 @@ auto RefreshRateSelector::getRankedFrameRatesLocked(const std::vector<LayerRequi
     if (!signals.touch && signals.idle &&
         !(policy->primaryRangeIsSingleRate() && hasExplicitVoteLayers)) {
         ALOGV("Idle");
-        const auto ranking = rankFrameRates(activeMode.getGroup(), RefreshRateOrder::Ascending);
+        auto ranking = rankFrameRates(activeMode.getGroup(), RefreshRateOrder::Ascending);
         SFTRACE_FORMAT_INSTANT("%s (Idle)", to_string(ranking.front().frameRateMode.fps).c_str());
-        return {ranking, GlobalSignals{.idle = true}};
+        return {std::move(ranking), GlobalSignals{.idle = true}};
     }
 
     if (layers.empty() || noVoteLayers == layers.size()) {
+        auto ranking = rankFrameRates(anchorGroup, RefreshRateOrder::Descending);
+        if (preferLowerRefreshIfNoVotes && anchorGroup == activeMode.getGroup()) {
+            const auto& fallback = ranking.front().frameRateMode;
+            const auto isEligible = [&](const ScoredFrameRate& scored) {
+                const auto& mode = scored.frameRateMode;
+                return mode.modePtr->getGroup() == anchorGroup && mode.fps >= 60_Hz &&
+                        mode.fps < fallback.fps &&
+                        mode.modePtr->getPeakFps() <= fallback.modePtr->getPeakFps();
+            };
+            const auto preferred = std::find_if(ranking.rbegin(), ranking.rend(), isEligible);
+            if (preferred != ranking.rend()) {
+                // Keep the rest of the policy ranking available for display coordination.
+                std::rotate(ranking.begin(), preferred.base() - 1, preferred.base());
+                ranking.front().score = std::numeric_limits<float>::max();
+                SFTRACE_FORMAT_INSTANT("%s (Small damage)",
+                                       to_string(ranking.front().frameRateMode.fps).c_str());
+                return {std::move(ranking), kNoSignals};
+            }
+        }
         ALOGV("No layers with votes");
-        const auto ranking = rankFrameRates(anchorGroup, RefreshRateOrder::Descending);
         SFTRACE_FORMAT_INSTANT("%s (No layers with votes)",
                                to_string(ranking.front().frameRateMode.fps).c_str());
-        return {ranking, kNoSignals};
+        return {std::move(ranking), kNoSignals};
     }
 
     // If all layers are category NoPreference, use the current config.

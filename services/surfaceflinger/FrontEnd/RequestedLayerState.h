@@ -127,6 +127,8 @@ struct RequestedLayerState : layer_state_t {
     bool protectedByApp{false}; // application requires protected path to external sink
     ui::Transform requestedTransform;
     std::shared_ptr<renderengine::ExternalTexture> externalTexture;
+    // Whether the buffer update in this commit supplied its own surface damage.
+    bool hasExplicitBufferDamage = false;
     gui::GameMode gameMode;
     scheduler::LayerInfo::FrameRate requestedFrameRate;
     uint32_t parentId = UNASSIGNED_LAYER_ID;

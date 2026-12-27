@@ -145,9 +145,9 @@ protected:
 
     void setDefaultLayerVote(Layer* layer,
                              LayerHistory::LayerVoteType vote) NO_THREAD_SAFETY_ANALYSIS {
-        auto [found, layerPair] = history().findLayer(layer->getSequence());
+        auto [found, entry] = history().findLayer(layer->getSequence());
         if (found != LayerHistory::LayerStatus::NotFound) {
-            layerPair->second->setDefaultLayerVote(vote);
+            entry->second.second->setDefaultLayerVote(vote);
         }
     }
 

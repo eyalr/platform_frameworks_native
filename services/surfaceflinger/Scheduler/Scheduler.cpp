@@ -34,9 +34,11 @@
 
 #include <scheduler/interface/ICompositor.h>
 
+#include <algorithm>
 #include <cinttypes>
 #include <cstdint>
 #include <functional>
+#include <iterator>
 #include <memory>
 #include <numeric>
 
@@ -56,6 +58,13 @@
 #include "VsyncSchedule.h"
 
 namespace android::scheduler {
+namespace {
+
+bool isSmallDamageHint(const RefreshRateSelector::LayerRequirement& requirement) {
+    return requirement.preferLowerRefreshIfNoVotes;
+}
+
+} // namespace
 
 Scheduler::Scheduler(ICompositor& compositor, ISchedulerCallback& callback, FeatureFlags features,
                      surfaceflinger::Factory& factory, Fps activeRefreshRate, TimeStats& timeStats)
@@ -1251,10 +1260,19 @@ void Scheduler::setLayerProperties(int32_t id, const android::scheduler::LayerPr
     mLayerHistory.setLayerProperties(id, properties);
 }
 
+bool Scheduler::isSmallDamageRefreshFallbackEnabled() {
+    static const bool enabled =
+            base::GetBoolProperty("debug.sf.lower_refresh_for_small_damage", false);
+    return enabled;
+}
+
 bool Scheduler::canAnySelectorSwitch() const {
     std::scoped_lock lock(mDisplayLock);
     ftl::FakeGuard guard(kMainThreadContext);
+    return canAnySelectorSwitchLocked();
+}
 
+bool Scheduler::canAnySelectorSwitchLocked() const {
     for (const auto& [_, display] : mDisplays) {
         if (display.powerMode != hal::PowerMode::ON) {
             continue;
@@ -1269,16 +1287,23 @@ bool Scheduler::canAnySelectorSwitch() const {
 void Scheduler::chooseRefreshRateForContent(
         const surfaceflinger::frontend::LayerHierarchy* hierarchy,
         bool updateAttachedChoreographer) {
-    const bool canSwitch =
-            FlagManager::getInstance().follower_arbitrary_refresh_rate_selection_combined()
-            ? canAnySelectorSwitch()
-            : pacesetterSelectorPtr()->canSwitch();
+    const auto [canSwitch, includeSmallDamageHints] = [&] {
+        std::scoped_lock lock(mDisplayLock);
+        ftl::FakeGuard guard(kMainThreadContext);
+        const bool canSwitch =
+                FlagManager::getInstance().follower_arbitrary_refresh_rate_selection_combined()
+                ? canAnySelectorSwitchLocked()
+                : pacesetterSelectorPtrLocked()->canSwitch();
+        const bool includeSmallDamageHints = canSwitch && isSmallDamageRefreshFallbackEnabled() &&
+                canUseSmallDamageFallbackLocked();
+        return std::pair{canSwitch, includeSmallDamageHints};
+    }();
 
     if (!canSwitch) return;
 
     SFTRACE_CALL();
 
-    LayerHistory::Summary summary = mLayerHistory.summarize(systemTime());
+    LayerHistory::Summary summary = mLayerHistory.summarize(systemTime(), includeSmallDamageHints);
     if (FlagManager::getInstance().bugfix_force_recompute_content_requirements()) {
         applyPolicy(&Policy::contentRequirementsWithFix, std::move(summary));
     } else {
@@ -1970,53 +1995,63 @@ auto Scheduler::applyPolicy(S Policy::* statePtr, T&& newState,
     return consideredSignals;
 }
 
+bool Scheduler::canUseSmallDamageFallbackLocked() const {
+    const auto pacesetter = pacesetterDisplayLocked();
+    if (!pacesetter || !asPhysicalDisplayId(pacesetter->get().displayId) ||
+        pacesetter->get().powerMode != hal::PowerMode::ON) {
+        return false;
+    }
+
+    // Followers can inherit the pacesetter's rate before considering their own layer votes.
+    return mDisplays.size() == 1 ||
+            std::none_of(mDisplays.cbegin(), mDisplays.cend(), [&](const auto& entry) {
+                return entry.first != pacesetter->get().displayId &&
+                        entry.second.powerMode != hal::PowerMode::OFF;
+            });
+}
+
+const LayerHistory::Summary& Scheduler::contentRequirementsForModeSelectionLocked(
+        LayerHistory::Summary& filtered) const {
+    const LayerHistory::Summary& summary =
+            FlagManager::getInstance().bugfix_force_recompute_content_requirements()
+            ? static_cast<const LayerHistory::Summary&>(mPolicy.contentRequirementsWithFix)
+            : mPolicy.contentRequirementsBuggy;
+
+    // A topology change can precede the next layer summary.
+    if (std::any_of(summary.begin(), summary.end(), isSmallDamageHint) &&
+        !canUseSmallDamageFallbackLocked()) {
+        std::copy_if(summary.begin(), summary.end(), std::back_inserter(filtered),
+                     [](const auto& requirement) { return !isSmallDamageHint(requirement); });
+        return filtered;
+    }
+    return summary;
+}
+
 auto Scheduler::chooseDisplayModes() const -> DisplayModeChoiceMap {
     SFTRACE_CALL();
 
+    LayerHistory::Summary filtered;
+    const auto& requirements = contentRequirementsForModeSelectionLocked(filtered);
     DisplayModeChoiceMap modeChoices;
 
-    const Fps pacesetterFps = [&]() REQUIRES(mPolicyLock, mDisplayLock, kMainThreadContext) {
-        auto rankedFrameRates = [&]() REQUIRES(mPolicyLock, mDisplayLock, kMainThreadContext) {
-            if (FlagManager::getInstance().bugfix_force_recompute_content_requirements()) {
-                return pacesetterSelectorPtrLocked()
-                        ->getRankedFrameRates(mPolicy.contentRequirementsWithFix,
-                                              makeGlobalSignals(*mPacesetterDisplayId));
-            } else {
-                return pacesetterSelectorPtrLocked()
-                        ->getRankedFrameRates(mPolicy.contentRequirementsBuggy,
-                                              makeGlobalSignals(*mPacesetterDisplayId));
-            }
-        }();
-
-        const Fps pacesetterFps = rankedFrameRates.ranking.front().frameRateMode.fps;
-
-        modeChoices.try_emplace(*mPacesetterDisplayId,
-                                DisplayModeChoice::from(std::move(rankedFrameRates)));
-        return pacesetterFps;
-    }();
+    auto pacesetterRanking = pacesetterSelectorPtrLocked()->getRankedFrameRates(
+            requirements, makeGlobalSignals(*mPacesetterDisplayId));
+    const Fps pacesetterFps = pacesetterRanking.ranking.front().frameRateMode.fps;
+    modeChoices.try_emplace(*mPacesetterDisplayId,
+                            DisplayModeChoice::from(std::move(pacesetterRanking)));
 
     // Choose a mode for powered-on follower displays.
     for (const auto& [id, display] : mDisplays) {
         if (id == *mPacesetterDisplayId) continue;
         if (display.powerMode != hal::PowerMode::ON) continue;
 
-        DisplayIdVariant globalSignalsId =
+        const DisplayIdVariant globalSignalsId =
                 FlagManager::getInstance().follower_arbitrary_refresh_rate_selection_combined()
                 ? id
                 : *mPacesetterDisplayId;
-
-        auto rankedFrameRates = [&]() REQUIRES(mPolicyLock, mDisplayLock, kMainThreadContext) {
-            if (FlagManager::getInstance().bugfix_force_recompute_content_requirements()) {
-                return display.selectorPtr->getRankedFrameRates(mPolicy.contentRequirementsWithFix,
-                                                                makeGlobalSignals(globalSignalsId),
-                                                                pacesetterFps);
-            } else {
-                return display.selectorPtr->getRankedFrameRates(mPolicy.contentRequirementsBuggy,
-                                                                makeGlobalSignals(globalSignalsId),
-                                                                pacesetterFps);
-            };
-        }();
-        modeChoices.try_emplace(id, DisplayModeChoice::from(std::move(rankedFrameRates)));
+        auto followerRanking = display.selectorPtr->getRankedFrameRates(
+                requirements, makeGlobalSignals(globalSignalsId), pacesetterFps);
+        modeChoices.try_emplace(id, DisplayModeChoice::from(std::move(followerRanking)));
     }
 
     return modeChoices;
@@ -2049,23 +2084,16 @@ GlobalSignals Scheduler::makeGlobalSignals(DisplayIdVariant displayId) const {
 }
 
 FrameRateMode Scheduler::getPreferredDisplayMode() {
-    std::lock_guard<std::mutex> lock(mPolicyLock);
-    const auto pacesetterId = FTL_FAKE_GUARD(mDisplayLock, *mPacesetterDisplayId);
-    const auto frameRateMode = [&]() REQUIRES(mPolicyLock) {
-        if (FlagManager::getInstance().bugfix_force_recompute_content_requirements()) {
-            return pacesetterSelectorPtr()
-                    ->getRankedFrameRates(mPolicy.contentRequirementsWithFix,
-                                          makeGlobalSignals(pacesetterId))
-                    .ranking.front()
-                    .frameRateMode;
-        } else {
-            return pacesetterSelectorPtr()
-                    ->getRankedFrameRates(mPolicy.contentRequirementsBuggy,
-                                          makeGlobalSignals(pacesetterId))
-                    .ranking.front()
-                    .frameRateMode;
-        }
-    }();
+    std::scoped_lock policyLock(mPolicyLock);
+    std::scoped_lock displayLock(mDisplayLock);
+    ftl::FakeGuard guard(kMainThreadContext);
+
+    const auto pacesetterId = *mPacesetterDisplayId;
+    LayerHistory::Summary filtered;
+    const auto& requirements = contentRequirementsForModeSelectionLocked(filtered);
+    const auto ranking = pacesetterSelectorPtrLocked()->getRankedFrameRates(
+            requirements, makeGlobalSignals(pacesetterId));
+    const auto frameRateMode = ranking.ranking.front().frameRateMode;
 
     // Make sure the stored mode is up to date.
     mPolicy.modeOpt[pacesetterId] = frameRateMode;

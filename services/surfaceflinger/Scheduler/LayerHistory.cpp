@@ -116,20 +116,20 @@ void LayerHistory::deregisterLayer(Layer* layer) {
 void LayerHistory::record(int32_t id, const LayerProps& layerProps, nsecs_t presentTime,
                           nsecs_t now, LayerUpdateType updateType) {
     std::lock_guard lock(mLock);
-    auto [found, layerPair] = findLayer(id);
+    auto [found, entry] = findLayer(id);
     if (found == LayerStatus::NotFound) {
         // Offscreen layer
         ALOGV("%s: %d not registered", __func__, id);
         return;
     }
 
-    auto& info = layerPair->second;
+    auto& info = entry->second.second;
     info->setLastPresentTime(presentTime, now, updateType, mModeChangePending, layerProps);
 
     // Activate layer if inactive.
     if (found == LayerStatus::LayerInInactiveMap) {
-        mActiveLayerInfos.try_emplace(id, layerPair->first, std::move(info));
-        mInactiveLayerInfos.erase(id);
+        mActiveLayerInfos.try_emplace(id, entry->second.first, std::move(info));
+        mInactiveLayerInfos.erase(entry);
     }
 }
 
@@ -138,38 +138,38 @@ void LayerHistory::setDefaultFrameRateCompatibility(int32_t id,
                                                     bool contentDetectionEnabled) {
     std::lock_guard lock(mLock);
 
-    auto [found, layerPair] = findLayer(id);
+    auto [found, entry] = findLayer(id);
     if (found == LayerStatus::NotFound) {
         // Offscreen layer
         ALOGV("%s: %d not registered", __func__, id);
         return;
     }
 
-    const auto& info = layerPair->second;
+    const auto& info = entry->second.second;
     info->setDefaultLayerVote(getVoteType(frameRateCompatibility, contentDetectionEnabled));
 }
 
 void LayerHistory::setLayerProperties(int32_t id, const LayerProps& properties) {
     std::lock_guard lock(mLock);
 
-    auto [found, layerPair] = findLayer(id);
+    auto [found, entry] = findLayer(id);
     if (found == LayerStatus::NotFound) {
         // Offscreen layer
         ALOGV("%s: %d not registered", __func__, id);
         return;
     }
 
-    auto& info = layerPair->second;
+    auto& info = entry->second.second;
     info->setProperties(properties);
 
     // Activate layer if inactive and visible.
     if (found == LayerStatus::LayerInInactiveMap && info->isVisible()) {
-        mActiveLayerInfos.try_emplace(id, layerPair->first, std::move(info));
-        mInactiveLayerInfos.erase(id);
+        mActiveLayerInfos.try_emplace(id, entry->second.first, std::move(info));
+        mInactiveLayerInfos.erase(entry);
     }
 }
 
-auto LayerHistory::summarize(nsecs_t now) -> Summary {
+auto LayerHistory::summarize(nsecs_t now, bool includeSmallDamageHints) -> Summary {
     SFTRACE_CALL();
     Summary summary;
 
@@ -189,6 +189,11 @@ auto LayerHistory::summarize(nsecs_t now) -> Summary {
         const auto votes = info->getRefreshRateVote(now);
         for (LayerInfo::LayerVote vote : votes) {
             if (vote.isNoVote()) {
+                if (includeSmallDamageHints && vote.preferLowerRefreshIfNoVotes &&
+                    info->getRefreshRateSelector() && info->getCloneFilters().empty()) {
+                    summary.push_back({.layerFilter = info->getLayerFilter(),
+                                       .preferLowerRefreshIfNoVotes = true});
+                }
                 continue;
             }
 
@@ -409,24 +414,24 @@ std::string LayerHistory::dumpGameFrameRateOverridesLocked() const {
 
 float LayerHistory::getLayerFramerate(nsecs_t now, int32_t id) const {
     std::lock_guard lock(mLock);
-    auto [found, layerPair] = findLayer(id);
+    auto [found, entry] = findLayer(id);
     if (found != LayerStatus::NotFound) {
-        return layerPair->second->getFps(now).getValue();
+        return entry->second.second->getFps(now).getValue();
     }
     return 0.f;
 }
 
-auto LayerHistory::findLayer(int32_t id) -> std::pair<LayerStatus, LayerPair*> {
+auto LayerHistory::findLayer(int32_t id) -> std::pair<LayerStatus, LayerInfos::iterator> {
     // the layer could be in either the active or inactive map, try both
     auto it = mActiveLayerInfos.find(id);
     if (it != mActiveLayerInfos.end()) {
-        return {LayerStatus::LayerInActiveMap, &(it->second)};
+        return {LayerStatus::LayerInActiveMap, it};
     }
     it = mInactiveLayerInfos.find(id);
     if (it != mInactiveLayerInfos.end()) {
-        return {LayerStatus::LayerInInactiveMap, &(it->second)};
+        return {LayerStatus::LayerInInactiveMap, it};
     }
-    return {LayerStatus::NotFound, nullptr};
+    return {LayerStatus::NotFound, mInactiveLayerInfos.end()};
 }
 
 bool LayerHistory::isSmallDirtyArea(uint32_t dirtyArea, float threshold) const {

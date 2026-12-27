@@ -79,7 +79,7 @@ public:
     using Summary = std::vector<RefreshRateSelector::LayerRequirement>;
 
     // Rebuilds sets of active/inactive layers, and accumulates stats for active layers.
-    Summary summarize(nsecs_t now);
+    Summary summarize(nsecs_t now, bool includeSmallDamageHints = true);
 
     void clear();
 
@@ -132,9 +132,9 @@ private:
 
     // looks up a layer by sequence id in both layerInfo maps.
     // The first element indicates if and where the item was found
-    std::pair<LayerStatus, LayerPair*> findLayer(int32_t id) REQUIRES(mLock);
+    std::pair<LayerStatus, LayerInfos::iterator> findLayer(int32_t id) REQUIRES(mLock);
 
-    std::pair<LayerStatus, const LayerPair*> findLayer(int32_t id) const REQUIRES(mLock) {
+    std::pair<LayerStatus, LayerInfos::const_iterator> findLayer(int32_t id) const REQUIRES(mLock) {
         return const_cast<LayerHistory*>(this)->findLayer(id);
     }
 

@@ -2885,6 +2885,8 @@ void SurfaceFlinger::configure() {
 }
 
 void SurfaceFlinger::updateLayerHistory(nsecs_t now) {
+    const bool lowerRefreshForSmallDamage =
+            scheduler::Scheduler::isSmallDamageRefreshFallbackEnabled();
     // Cloned snapshots should be accounted for in layer history.
     std::unordered_map<int32_t /*Layer::sequence*/, std::vector<LayerFilter>> cloneMap;
     for (const auto& snapshot : mLayerSnapshotBuilder.getSnapshots()) {
@@ -2926,6 +2928,18 @@ void SurfaceFlinger::updateLayerHistory(nsecs_t now) {
             continue;
         }
 
+        const auto layerStack = snapshot->outputFilter.get().layerStack;
+        auto* const selector = mScheduler->selectorPtrForLayerStack(layerStack);
+        // The selector lookup can fall back to the pacesetter for an unmatched stack.
+        const bool considerSmallDamage = lowerRefreshForSmallDamage && snapshot->isVisible &&
+                snapshot->isSmallDirty && snapshot->changes.test(Changes::Buffer) &&
+                !snapshot->changes.any(Changes::Geometry | Changes::Visibility) &&
+                snapshot->surfaceDamage.get().getBounds().isValid() && selector &&
+                selector->getLayerFilter().layerStack == layerStack;
+        const auto* requestedLayer = considerSmallDamage
+                ? mLayerLifecycleManager.getLayerFromId(snapshot->sequence.get())
+                : nullptr;
+
         const auto layerProps = scheduler::LayerProps{
                 .visible = snapshot->isVisible,
                 .bounds = snapshot->geomLayerBounds,
@@ -2933,9 +2947,10 @@ void SurfaceFlinger::updateLayerHistory(nsecs_t now) {
                 .setFrameRateVote = snapshot->frameRate,
                 .frameRateSelectionPriority = snapshot->frameRateSelectionPriority,
                 .isSmallDirty = snapshot->isSmallDirty,
+                .isSmallDirtyForLowRefresh = requestedLayer &&
+                        requestedLayer->hasExplicitBufferDamage,
                 .isFrontBuffered = snapshot->isFrontBuffered(),
-                .refreshRateSelector = mScheduler->selectorPtrForLayerStack(
-                        snapshot->outputFilter.get().layerStack),
+                .refreshRateSelector = selector,
                 .clones = cloneMap[snapshot->sequence.get()],
         };
 
