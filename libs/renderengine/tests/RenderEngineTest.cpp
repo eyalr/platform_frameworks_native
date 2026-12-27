@@ -21,6 +21,8 @@
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wconversion"
 
+#include <SkRuntimeEffect.h>
+#include <SkString.h>
 #include <com_android_graphics_surfaceflinger_flags.h>
 #include <common/FlagManager.h>
 #include <cutils/properties.h>
@@ -1554,6 +1556,116 @@ TEST_P(RenderEngineTest, drawLayers_colorTransformAlphaPreservation_colorSource)
 
 TEST_P(RenderEngineTest, drawLayers_fillBufferAndBlurBackground_colorSource) {
     fillBufferAndBlurBackground<ColorSourceVariant>();
+}
+
+TEST_P(RenderEngineTest, drawLayers_zeroRadiusRegionsPreserveBackdropAndClips) {
+    if (!mRE->supportsBackgroundBlur()) {
+        GTEST_SKIP() << "Requires background blur";
+    }
+
+    DisplaySettings display;
+    display.outputDataspace = ui::Dataspace::V0_SRGB_LINEAR;
+    display.physicalDisplay = Rect(7, 13, DEFAULT_DISPLAY_WIDTH - 3, DEFAULT_DISPLAY_HEIGHT - 5);
+    display.clip = fullscreenRect();
+    display.orientation = ui::Transform::ROT_180;
+    display.skipBlurTracking = true;
+
+    LayerSettings background{};
+    background.geometry.boundaries = fullscreenRect().toFloatRect();
+    background.sourceDataspace = display.outputDataspace;
+    background.source.solidColor = half3(0.f, 1.f, 0.f);
+    background.alpha = 1.f;
+    LayerSettings left = background;
+    left.geometry.boundaries.right = DEFAULT_DISPLAY_WIDTH / 2;
+    left.source.solidColor = half3(1.f, 0.f, 0.f);
+    left.alpha = 0.5f;
+
+    LayerSettings zero{};
+    zero.geometry.boundaries = fullscreenRect().toFloatRect();
+    zero.skipContentDraw = true;
+    BlurRegion region{};
+    region.alpha = 1.f;
+    region.left = 8;
+    region.top = 12;
+    region.right = DEFAULT_DISPLAY_WIDTH - 6;
+    region.bottom = DEFAULT_DISPLAY_HEIGHT - 5;
+
+    const auto readPixels = [this](std::vector<uint8_t>& pixels) {
+        const auto& buffer = mBuffer->getBuffer();
+        const size_t rowBytes = buffer->getWidth() * 4;
+        const size_t strideBytes = buffer->getStride() * 4;
+        void* data = nullptr;
+        ASSERT_EQ(NO_ERROR, buffer->lock(GRALLOC_USAGE_SW_READ_OFTEN, &data));
+        const auto* src = static_cast<const uint8_t*>(data);
+        pixels.resize(rowBytes * buffer->getHeight());
+        for (size_t y = 0; y < buffer->getHeight(); ++y) {
+            std::copy_n(src + y * strideBytes, rowBytes, pixels.data() + y * rowBytes);
+        }
+        ASSERT_EQ(NO_ERROR, buffer->unlock());
+    };
+
+    std::vector<uint8_t> unfilteredPixels;
+    std::vector<uint8_t> previousFilteredPixels;
+    const auto compareWithZeroRegion = [&](const LayerSettings& effect, bool addToEffect,
+                                          const LayerSettings* laterEffect = nullptr) {
+        std::vector<uint8_t> referencePixels, candidatePixels;
+        std::vector<LayerSettings> layers{background, left, zero, effect};
+        if (laterEffect) {
+            layers.push_back(*laterEffect);
+        }
+        ASSERT_NO_FATAL_FAILURE(invokeDraw(display, layers));
+        ASSERT_NO_FATAL_FAILURE(readPixels(referencePixels));
+        if (&effect == &zero) {
+            unfilteredPixels = referencePixels;
+        } else {
+            EXPECT_NE(unfilteredPixels, referencePixels);
+            if (laterEffect) {
+                EXPECT_NE(previousFilteredPixels, referencePixels);
+            }
+            previousFilteredPixels = referencePixels;
+        }
+        layers[2].blurRegions.push_back(region);
+        if (addToEffect) {
+            layers[3].blurRegions.insert(layers[3].blurRegions.begin(), region);
+        }
+        if (laterEffect) {
+            layers.back().blurRegions.push_back(region);
+        }
+        ASSERT_NO_FATAL_FAILURE(invokeDraw(display, layers));
+        ASSERT_NO_FATAL_FAILURE(readPixels(candidatePixels));
+        EXPECT_EQ(referencePixels, candidatePixels);
+    };
+
+    ASSERT_NO_FATAL_FAILURE(compareWithZeroRegion(zero, false));
+
+    LayerSettings blurred = zero;
+    blurred.backgroundBlurRadius = 60;
+    BlurRegion large = region;
+    large.blurRadius = 32;
+    blurred.blurRegions.push_back(large);
+    ASSERT_NO_FATAL_FAILURE(compareWithZeroRegion(blurred, true));
+
+    BlurRegion small = large;
+    small.blurRadius = 2;
+    small.alpha = 0.6f;
+    small.left += 14;
+    blurred.blurRegions.push_back(small);
+    ASSERT_NO_FATAL_FAILURE(compareWithZeroRegion(blurred, true));
+
+    auto effect = SkRuntimeEffect::MakeForShader(SkString(R"(
+        uniform shader backdrop;
+        half4 main(float2 p) { return backdrop.eval(p + float2(20, 0)); }
+    )"));
+    ASSERT_TRUE(effect.effect) << effect.errorText.c_str();
+    LayerSettings behind = zero;
+    behind.alpha = 1.f;
+    behind.postProcessEffect = std::move(effect.effect);
+    behind.postProcessTarget = LayerSettings::SampleTarget::Behind;
+    ASSERT_NO_FATAL_FAILURE(compareWithZeroRegion(behind, true));
+
+    LayerSettings later = behind;
+    later.geometry.boundaries = FloatRect(16.f, 21.f, 102.f, 203.f);
+    ASSERT_NO_FATAL_FAILURE(compareWithZeroRegion(behind, true, &later));
 }
 
 TEST_P(RenderEngineTest, drawLayers_fillSmallLayerAndBlurBackground_colorSource) {

@@ -312,17 +312,34 @@ static inline std::pair<SkRRect, SkRRect> getBoundsAndClip(
     return {SkRRect::MakeRect(bounds), clip};
 }
 
-static inline bool layerSamplesBehind(const android::renderengine::LayerSettings& layer,
-                                      bool colorTransformModifiesAlpha) {
-    if (layer.backgroundBlurRadius > 0 || layer.blurRegions.size() ||
-        layer.postProcessTarget == LayerSettings::SampleTarget::Behind) {
-        // return false if the content is opaque and would therefore occlude the blur
-        const bool opaqueContent = (!layer.source.buffer.buffer || layer.source.buffer.isOpaque) &&
-                !layer.renderCommandBufferFrameId;
-        const bool opaqueAlpha = layer.alpha == 1.0f && !colorTransformModifiesAlpha;
-        return layer.skipContentDraw || !(opaqueContent && opaqueAlpha);
+static bool hasBehindPostProcess(const LayerSettings& layer) {
+    return layer.postProcessEffect &&
+            layer.postProcessTarget == LayerSettings::SampleTarget::Behind;
+}
+
+static bool layerSamplesBehind(const LayerSettings& layer, bool colorTransformModifiesAlpha) {
+    const bool samplesBehind = layer.backgroundBlurRadius > 0 || hasBehindPostProcess(layer) ||
+            std::any_of(layer.blurRegions.begin(), layer.blurRegions.end(),
+                        [](const BlurRegion& region) { return region.blurRadius > 0; });
+    if (!samplesBehind) {
+        return false;
     }
-    return false;
+
+    // Opaque content would occlude the effect.
+    const bool opaqueContent = (!layer.source.buffer.buffer || layer.source.buffer.isOpaque) &&
+            !layer.renderCommandBufferFrameId;
+    const bool opaqueAlpha = layer.alpha == 1.0f && !colorTransformModifiesAlpha;
+    return layer.skipContentDraw || !(opaqueContent && opaqueAlpha);
+}
+
+static bool requiresBlurCrossFade(const LayerSettings& layer, float maxCrossFadeRadius) {
+    // Region generation ignores zero-radius entries. They do not require a
+    // separate render target or snapshot to sample the unblurred input.
+    return (layer.backgroundBlurRadius > 0 && layer.backgroundBlurRadius < maxCrossFadeRadius) ||
+            std::any_of(layer.blurRegions.begin(), layer.blurRegions.end(),
+                        [maxCrossFadeRadius](const BlurRegion& region) {
+                            return region.blurRadius > 0 && region.blurRadius < maxCrossFadeRadius;
+                        });
 }
 
 static inline SkColor getSkColor(const android::vec4& color) {
@@ -1415,7 +1432,6 @@ void SkiaRenderEngine::drawLayersInternal(
     SkiaCapture::OffscreenState offscreenCaptureState;
     const LayerSettings* blurCompositionLayer = nullptr;
     if (mBlurFilter) {
-        bool requiresCompositionLayer = false;
         bool hasBlur = false;
         for (const auto& layer : layers) {
             // if the layer doesn't have blur or it is not visible then continue
@@ -1423,20 +1439,8 @@ void SkiaRenderEngine::drawLayersInternal(
                 continue;
             }
             hasBlur = true;
-            if (layer.postProcessEffect &&
-                layer.postProcessTarget == LayerSettings::SampleTarget::Behind) {
-                requiresCompositionLayer = true;
-            }
-            if (layer.backgroundBlurRadius > 0 &&
-                layer.backgroundBlurRadius < mBlurFilter->getMaxCrossFadeRadius()) {
-                requiresCompositionLayer = true;
-            }
-            for (auto region : layer.blurRegions) {
-                if (region.blurRadius < mBlurFilter->getMaxCrossFadeRadius()) {
-                    requiresCompositionLayer = true;
-                }
-            }
-            if (requiresCompositionLayer) {
+            if (hasBehindPostProcess(layer) ||
+                requiresBlurCrossFade(layer, mBlurFilter->getMaxCrossFadeRadius())) {
                 activeSurface =
                         context->createRenderTarget(dstSurface->imageInfo(), &dstSurface->props(),
                                                     "CompositionLayer");
@@ -1791,22 +1795,11 @@ void SkiaRenderEngine::drawLayersInternal(
                 // if multiple layers have blur, then we need to take a snapshot now because
                 // only the lowest layer will have blurImage populated earlier
                 if (!blurInput) {
-                    bool requiresCrossFadeWithBlurInput = false;
-                    if (!mBlurFilter->supportsPipelining()) {
-                        if (layer.backgroundBlurRadius > 0 &&
-                            layer.backgroundBlurRadius < mBlurFilter->getMaxCrossFadeRadius()) {
-                            requiresCrossFadeWithBlurInput = true;
-                        }
-                        for (auto region : layer.blurRegions) {
-                            if (region.blurRadius < mBlurFilter->getMaxCrossFadeRadius()) {
-                                requiresCrossFadeWithBlurInput = true;
-                            }
-                        }
-                    }
-                    if (requiresCrossFadeWithBlurInput) {
-                        // If we require cross fading with the blur input, we need to make sure we
-                        // make a copy of the surface to the image since we will be writing to the
-                        // surface while sampling the blurInput.
+                    if (hasBehindPostProcess(layer) ||
+                        (!mBlurFilter->supportsPipelining() &&
+                         requiresBlurCrossFade(layer, mBlurFilter->getMaxCrossFadeRadius()))) {
+                        // These draws sample the unblurred input while writing to the same surface.
+                        // Keep the input immutable for the duration of the draws.
                         blurInput = activeSurface->makeImageSnapshot();
                     } else {
                         blurInput = activeSurface->makeTemporaryImage();
@@ -2021,8 +2014,7 @@ void SkiaRenderEngine::drawLayersInternal(
                     }
                 }
 
-                if (layer.postProcessTarget == renderengine::LayerSettings::SampleTarget::Behind &&
-                    layer.postProcessEffect) {
+                if (hasBehindPostProcess(layer)) {
                     const auto drawInverse =
                             canvas->getTotalMatrix().invert().value_or(SkMatrix::I());
                     auto inputShader =
