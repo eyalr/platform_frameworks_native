@@ -19,6 +19,9 @@
 #include <include/core/SkImageInfo.h>
 #include <ui/GraphicTypes.h>
 #include <ui/Size.h>
+#include <array>
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include "../AutoBackendTexture.h"
@@ -43,6 +46,27 @@ static constexpr int kMaxSurfaces = 6;
 struct UnchangedBlurSource;
 
 struct LayerSwapChain {
+    // These values only gate the cost of attempting a GPU comparison. Equal hints do not
+    // establish pixel equality, and no buffer or fence reference is retained.
+    struct BlurBufferHint {
+        struct Source {
+            uint64_t bufferId = 0;
+            uintptr_t acquireFence = 0;
+            bool operator==(const Source&) const = default;
+        };
+        std::array<Source, 4> sources{};
+        std::size_t count = 0;
+        bool operator==(const BlurBufferHint&) const = default;
+    };
+
+    struct FinalInputHistory {
+        BlurBufferHint hint;
+        SkISize inputSize;
+        SkISize outputSize;
+        ui::Dataspace dataspace;
+        float step;
+    };
+
     // If true, this swap chain is borrowed as a temporary scratch buffer for
     // secondary blurs in multi-blur scenarios. In this mode, pipelined double
     // buffering is disabled, and we only use the idle intermediate surfaces to
@@ -53,6 +77,8 @@ struct LayerSwapChain {
     float mFilterDepth = 0.0f;
     float mStep = 0.0f;
     bool mNeedsPropagation = false;
+    std::optional<BlurBufferHint> mBlurBufferHint;
+    std::optional<FinalInputHistory> mFinalInputHistory;
     BlurSourceHistory<UnchangedBlurSource> mBlurSourceHistory;
     // Captured with the primary pass parameters consumed by asynchronous propagation.
     bool mClipIntermediates = false;

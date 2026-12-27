@@ -52,6 +52,7 @@
 #include <SkSurface.h>
 #include <SkTileMode.h>
 #include <android-base/properties.h>
+#include <android/hardware_buffer.h>
 #include <android-base/stringprintf.h>
 #include <android/ipcrenderbuffer/RenderBufferOps.h>
 #include <com_android_graphics_libgui_flags.h>
@@ -431,8 +432,11 @@ SkiaRenderEngine::SkiaRenderEngine(Threaded threaded, PixelFormat pixelFormat,
             ALOGD("Background Blurs Enabled (Kawase dual-filtering V2 algorithm)");
             mEnableUnchangedBlurReuse =
                     base::GetBoolProperty("debug.renderengine.kawase2_reuse_unchanged", true);
+            mEnableExactBufferBlurReuse =
+                    base::GetBoolProperty("debug.renderengine.kawase2_exact_buffer_reuse", true);
             mBlurFilter = std::make_unique<KawaseBlurDualFilterV2>(mRuntimeEffectManager, mCapture,
-                                                                   mTextureCleanupMgr);
+                                                                   mTextureCleanupMgr,
+                                                                   mEnableExactBufferBlurReuse);
             break;
         }
     }
@@ -574,6 +578,25 @@ static SkColorMatrix toSkColorMatrix(const android::mat4& matrix) {
                              matrix[3][3], 0);
     }
     // clang-format on
+}
+
+static std::optional<LayerSwapChain::BlurBufferHint> makeBlurBufferHint(
+        const std::vector<LayerSettings>& layers, const LayerSettings& blurLayer) {
+    constexpr uint64_t kUnsupportedUsage =
+            static_cast<uint64_t>(GRALLOC_USAGE_PROTECTED) | AHARDWAREBUFFER_USAGE_FRONT_BUFFER;
+    LayerSwapChain::BlurBufferHint hint;
+    for (const auto& layer : layers) {
+        if (&layer == &blurLayer) break;
+        const auto& source = layer.source.buffer;
+        if (layer.skipContentDraw || !source.buffer) continue;
+        if ((source.buffer->getUsage() & kUnsupportedUsage) ||
+            hint.count == hint.sources.size()) {
+            return std::nullopt;
+        }
+        hint.sources[hint.count++] = {source.buffer->getId(),
+                                      reinterpret_cast<uintptr_t>(source.fence.get())};
+    }
+    return hint.count ? std::optional(hint) : std::nullopt;
 }
 
 static bool needsToneMapping(ui::Dataspace sourceDataspace, ui::Dataspace destinationDataspace) {
@@ -1487,6 +1510,7 @@ void SkiaRenderEngine::drawLayersInternal(
                 auto it = mActiveBlurSwapChains.find(displayKey);
                 if (it != mActiveBlurSwapChains.end() && it->second) {
                     it->second->mInitialChainAcquired = false;
+                    it->second->mFinalInputHistory.reset();
                 }
             }
             // Update last active time for all swap chains that are active in this frame
@@ -1534,6 +1558,7 @@ void SkiaRenderEngine::drawLayersInternal(
                 // mNeedsPropagation = true, reset it on timeout to prevent permanent VRAM leaks.
                 if (timedOut && chainPtr->mNeedsPropagation) {
                     chainPtr->mNeedsPropagation = false;
+                    chainPtr->mFinalInputHistory.reset();
                 }
                 return currentFrameBlurKeys.find(key) == currentFrameBlurKeys.end() && timedOut;
             });
@@ -1550,11 +1575,14 @@ void SkiaRenderEngine::drawLayersInternal(
     std::optional<UnchangedBlurSource> unchangedBlurSource;
     std::shared_ptr<LayerSwapChain> unchangedBlurChain;
     bool reusedUnchangedBlur = false;
-    const bool canCheckUnchangedBlur = mEnableUnchangedBlurReuse && !display.skipBlurTracking &&
+    const bool canDropGpuWork = options.test(DrawingOptions::CanDropGpuWork);
+    const bool allowBlurHistory = !canDropGpuWork && !display.skipBlurTracking &&
             !display.namePlusId.empty() && activePipelinedBlurCount == 1 && !mInProtectedContext &&
             !mCapture.isCaptureRunning() && !mRenderDocCaptureNextFrame &&
             context->getBackend_onlyUseForCriticalWorkarounds() ==
                     RenderEngine::SkiaBackend::Graphite;
+    const bool canCheckUnchangedBlur = mEnableUnchangedBlurReuse && allowBlurHistory;
+    const bool canCompareBlurInputs = mEnableExactBufferBlurReuse && allowBlurHistory;
     for (const auto& layer : layers) {
         SFTRACE_FORMAT("DrawLayer: %s", layer.name.c_str());
 
@@ -1717,6 +1745,10 @@ void SkiaRenderEngine::drawLayersInternal(
                                             swapChainPtr->mCurrentLayerId = layer.uniqueLayerId;
                                             mBlurFilter->firstFrame(swapChainPtr);
                                         }
+                                        if (currentDisplayFrame !=
+                                            swapChainPtr->mLastActiveFrameNumber + 1) {
+                                            swapChainPtr->mFinalInputHistory.reset();
+                                        }
                                         swapChainPtr->mLastActiveFrameNumber = currentDisplayFrame;
                                     } else {
                                         swapChainPtr->mScratchModeOnly = true;
@@ -1734,6 +1766,12 @@ void SkiaRenderEngine::drawLayersInternal(
                     // Result is only valid until the next call to generateTemporaryImage (for a
                     // given BlurFilter). Safe to invalidate after all desired drawBlurRegion
                     // invocations have been made for a particular blurred SkImage.
+                    if (swapChainPtr) {
+                        swapChainPtr->mBlurBufferHint.reset();
+                        if (canDropGpuWork) {
+                            swapChainPtr->mBlurSourceHistory.reset();
+                        }
+                    }
                     if (canCheckUnchangedBlur && swapChainPtr && !swapChainPtr->mScratchModeOnly &&
                         layer.backgroundBlurRadius > 0) {
                         unchangedBlurSource = makeUnchangedBlurSource(
@@ -1741,6 +1779,7 @@ void SkiaRenderEngine::drawLayersInternal(
                                 blurInput->imageInfo(), activeSurface->props(), blurRect,
                                 blurCompositionLayer == &layer);
                         if (unchangedBlurSource) {
+                            swapChainPtr->mFinalInputHistory.reset();
                             unchangedBlurChain = swapChainSp;
                             if (swapChainPtr->mBlurSourceHistory.matches(currentDisplayFrame,
                                                                           *unchangedBlurSource)) {
@@ -1751,6 +1790,16 @@ void SkiaRenderEngine::drawLayersInternal(
                                     return image;
                                 }
                             }
+                        }
+                    }
+                    if (swapChainPtr) {
+                        if (!unchangedBlurSource && canCompareBlurInputs &&
+                            !swapChainPtr->mScratchModeOnly && layer.backgroundBlurRadius > 0 &&
+                            layer.blurRegions.empty() && layer.blurThrottlingTargetFps == 0) {
+                            swapChainPtr->mBlurBufferHint = makeBlurBufferHint(layers, layer);
+                        }
+                        if (!swapChainPtr->mBlurBufferHint) {
+                            swapChainPtr->mFinalInputHistory.reset();
                         }
                     }
                     sk_sp<SkImage> blurredImage =
@@ -2321,6 +2370,9 @@ void SkiaRenderEngine::drawLayersInternal(
                     waitFence(context, base::borrowed_fd(drawFenceCopy->get()), options);
                 }
                 const auto blurResult = flushAndSubmit(context, "KawaseBlurAsync", options);
+                if (!res.has_value() || !blurResult.has_value() || canDropGpuWork) {
+                    chainPtr->mFinalInputHistory.reset();
+                }
                 if (chainPtr == unchangedBlurChain) {
                     submittedUnchangedBlur = blurResult.has_value();
                 }

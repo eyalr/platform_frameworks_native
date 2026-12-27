@@ -18,6 +18,7 @@
 
 #include <SkCanvas.h>
 #include <SkImage.h>
+#include <SkPaint.h>
 #include <SkRuntimeEffect.h>
 #include <SkSurface.h>
 #include <common/FlagManager.h>
@@ -55,7 +56,8 @@ public:
                                                     1 * kInverseInputScale, 1 * kInverseInputScale};
 
     explicit KawaseBlurDualFilterV2(RuntimeEffectManager& effectManager, const SkiaCapture& capture,
-                                    AutoBackendTexture::CleanupManager& cleanupMgr);
+                                    AutoBackendTexture::CleanupManager& cleanupMgr,
+                                    bool enableExactBufferReuse = false);
     virtual ~KawaseBlurDualFilterV2() {}
 
     sk_sp<SkImage> readPipelinedBlur(SkiaGpuContext* context, const DisplaySettings& display,
@@ -99,12 +101,31 @@ private:
     sk_sp<SkRuntimeEffect> mQuarterResDownSampleBlurEffect;
     sk_sp<SkRuntimeEffect> mHalfResDownSampleBlurEffect;
     sk_sp<SkRuntimeEffect> mUpSampleBlurEffect;
+    sk_sp<SkRuntimeEffect> mCompareFinalInputEffect;
+    sk_sp<SkRuntimeEffect> mReduceEqualityEffect;
+    sk_sp<SkRuntimeEffect> mReuseFinalLagEffect;
 
     AutoBackendTexture::CleanupManager& mTextureCleanupMgr;
     const SkiaCapture& mCapture;
 
     // The device test disables this to render a full-write reference through the same pipeline.
     bool mEnableIntermediateClipping = true;
+
+    struct FinalReuseShaders {
+        sk_sp<SkShader> priorLag;
+        sk_sp<SkShader> equal;
+    };
+
+    FinalReuseShaders compareFinalInputs(sk_sp<SkSurface> surfaces[], SkSurface& priorInput,
+                                         SkISize extent, SkSurface& priorLag) const;
+    sk_sp<SkShader> makeFinalReuseShader(sk_sp<SkShader> filtered,
+                                         const FinalReuseShaders& reuse) const;
+    bool shareFinalLag(SkSurface& target, SkSurface& scratch, const sk_sp<SkImage>& source,
+                       const SkImageInfo& logicalInput, const SkImageInfo& logicalOutput,
+                       float radius, const SkIRect& stamp, const FinalReuseShaders& reuse) const;
+    SkPaint makeBlurPaint(sk_sp<SkShader>, const SkIRect& srcRect, const SkMatrix& srcRectToInput,
+                          bool inputEdgesNeedClamp, float radius, float alpha,
+                          const sk_sp<SkRuntimeEffect>&) const;
 
     static SkIRect getIntermediateClip(const SkImageInfo& logicalOutput, int surfaceWidth,
                                        int surfaceHeight);

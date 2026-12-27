@@ -17,6 +17,8 @@
 #include <android-base/properties.h>
 #include <common/FlagManager.h>
 #include <gtest/gtest.h>
+#include <SkColor.h>
+#include <SkShader.h>
 #include <include/gpu/graphite/Context.h>
 #include <renderengine/ExternalTexture.h>
 #include <renderengine/impl/ExternalTexture.h>
@@ -131,13 +133,15 @@ protected:
 
     void drawBlurFrameAndReadPixels(const DisplaySettings& display,
                                     const std::vector<LayerSettings>& layers, bool clip,
-                                    std::vector<uint8_t>& pixels, bool reuseUnchanged = false) {
+                                    std::vector<uint8_t>& pixels, bool reuseUnchanged = false,
+                                    bool exactBufferReuse = false) {
         // The render fence can signal before asynchronous propagation has completed recording.
         // Drain the threaded work queue before changing the per-filter test switch.
         mRE->getRenderEngineTid();
         auto* filter = static_cast<KawaseBlurDualFilterV2*>(mSkiaRE->mBlurFilter.get());
         filter->mEnableIntermediateClipping = clip;
         mSkiaRE->mEnableUnchangedBlurReuse = reuseUnchanged;
+        mSkiaRE->mEnableExactBufferBlurReuse = exactBufferReuse;
 
         auto result = mRE->drawLayers(display, layers, mBuffer, base::unique_fd()).get();
         ASSERT_TRUE(result.ok());
@@ -167,6 +171,45 @@ protected:
         ASSERT_TRUE(surface);
         ASSERT_NO_FATAL_FAILURE(
                 readSurface(*mSkiaRE->getActiveContext()->graphiteContext(), *surface, pixels));
+    }
+
+    void readFinalInputProof(const LayerSwapChain& chain, uint8_t& equal) {
+        std::lock_guard lock(mSkiaRE->mRenderingMutex);
+        ASSERT_TRUE(chain.mFinalInputHistory);
+        const auto dataspace = chain.mCurrentOutputDataspace;
+        const auto input = chain.mUnprotectedTextures[1]->getOrCreateSurface(dataspace);
+        const auto size = chain.mFinalInputHistory->inputSize;
+        const auto quarter = [](int size) { return (size + 3) / 4; };
+        int width = quarter(std::min(input->width(), size.width() + 2));
+        int height = quarter(std::min(input->height(), size.height() + 2));
+        size_t slot = 2;
+        while (width > 1 || height > 1) {
+            width = quarter(width);
+            height = quarter(height);
+            slot = slot == 2 ? 3 : 2;
+        }
+        std::vector<uint8_t> pixels;
+        const auto mask = chain.mUnprotectedTextures[slot]->getOrCreateSurface(dataspace);
+        ASSERT_NO_FATAL_FAILURE(
+                readSurface(*mSkiaRE->getActiveContext()->graphiteContext(), *mask, pixels));
+        ASSERT_GE(pixels.size(), 4u);
+        equal = pixels[0];
+    }
+
+    bool exactBufferEffectsAvailable() const {
+        const auto* filter = static_cast<const KawaseBlurDualFilterV2*>(mSkiaRE->mBlurFilter.get());
+        return filter->mCompareFinalInputEffect && filter->mReduceEqualityEffect &&
+                filter->mReuseFinalLagEffect;
+    }
+
+    void checkFinalReuseShaderConstruction() const {
+        const auto* filter = static_cast<const KawaseBlurDualFilterV2*>(mSkiaRE->mBlurFilter.get());
+        for (const SkColor verdict : {SK_ColorWHITE, SK_ColorBLACK}) {
+            EXPECT_TRUE(filter->makeFinalReuseShader(
+                    SkShaders::Color(SK_ColorBLUE),
+                    {SkShaders::Color(SK_ColorRED), SkShaders::Color(verdict)}));
+        }
+        EXPECT_FALSE(filter->makeFinalReuseShader(SkShaders::Color(SK_ColorBLUE), {}));
     }
 
     static std::vector<LayerSettings> blurReplayLayers(size_t frame, uint32_t radius,
@@ -568,6 +611,103 @@ TEST_P(SkiaRenderEngineBlurTest, UnchangedWarmLagMatchesTheReferenceAcrossInvali
         }
         EXPECT_FALSE(chain.mNeedsPropagation);
         priorSlot = chain.mIdx;
+    }
+}
+
+TEST_P(SkiaRenderEngineBlurTest, BufferLagProofChecksPixelsEvenWhenBufferAndFenceRepeat) {
+    if (GetParam()->skiaBackend() != RenderEngine::SkiaBackend::Graphite) {
+        GTEST_SKIP() << "Buffer lag proof requires Graphite";
+    }
+    if (!base::GetBoolProperty("debug.renderengine.kawase2_exact_buffer_reuse", true)) {
+        GTEST_SKIP() << "Buffer lag proof is disabled";
+    }
+    ASSERT_EQ(activeBackend(), RenderEngine::SkiaBackend::Graphite);
+    ASSERT_TRUE(exactBufferEffectsAvailable());
+    ASSERT_NO_FATAL_FAILURE(checkFinalReuseShaderConstruction());
+
+    const auto buffer = sp<GraphicBuffer>::make(
+            64u, 64u, HAL_PIXEL_FORMAT_RGBA_8888, 1u,
+            static_cast<uint64_t>(GRALLOC_USAGE_SW_WRITE_OFTEN | GRALLOC_USAGE_HW_TEXTURE),
+            "exact-blur-input");
+    ASSERT_EQ(NO_ERROR, buffer->initCheck());
+    const auto texture = std::make_shared<impl::ExternalTexture>(
+            buffer, *mRE, impl::ExternalTexture::Usage::READABLE);
+
+    DisplaySettings reference;
+    reference.namePlusId = "exact_reference";
+    reference.physicalDisplay = Rect(0, 0, 128, 256);
+    reference.clip = reference.physicalDisplay;
+    reference.outputDataspace = ui::Dataspace::SRGB;
+    DisplaySettings candidate = reference;
+    candidate.namePlusId = "exact_candidate";
+    const BlurSwapChainKey referenceKey(reference.namePlusId, std::nullopt, -1);
+    const BlurSwapChainKey candidateKey(candidate.namePlusId, std::nullopt, -1);
+
+    struct Frame {
+        uint32_t radius;
+        uint8_t backdrop;
+        std::optional<uint8_t> equality;
+    };
+    const Frame frames[] = {{60, 33, std::nullopt}, // Synchronous prime.
+                            {60, 33, std::nullopt}, // First eligible async output.
+                            {60, 33, 255},         // Same pixels.
+                            {60, 218, 0},          // Same identity with a different input.
+                            {60, 218, 255},
+                            {12, 81, std::nullopt}, // Fractional final blend.
+                            {60, 81, std::nullopt}, // Rebuild the paired input and lag.
+                            {60, 81, 255}};
+    std::vector<uint8_t> referencePixels, candidatePixels, priorLag;
+    for (size_t i = 0; i < std::size(frames); ++i) {
+        SCOPED_TRACE(i);
+        const auto& frame = frames[i];
+        void* pixels = nullptr;
+        ASSERT_EQ(NO_ERROR, buffer->lock(GRALLOC_USAGE_SW_WRITE_OFTEN, &pixels));
+        auto* rgba = static_cast<uint8_t*>(pixels);
+        for (size_t y = 0; y < buffer->getHeight(); ++y) {
+            for (size_t x = 0; x < buffer->getWidth(); ++x) {
+                auto* pixel = rgba + (y * buffer->getStride() + x) * 4;
+                pixel[0] = frame.backdrop;
+                pixel[1] = x * 4;
+                pixel[2] = y * 4;
+                pixel[3] = 255;
+            }
+        }
+        ASSERT_EQ(NO_ERROR, buffer->unlock());
+
+        auto layers = blurReplayLayers(0, frame.radius, 75.0f);
+        layers.front().source.buffer.buffer = texture;
+        layers.front().source.buffer.isOpaque = true;
+        layers.front().source.buffer.fence = Fence::NO_FENCE;
+        layers.erase(layers.begin() + 1, layers.end() - 1);
+        auto foreground = layers.front();
+        foreground.geometry.boundaries = FloatRect(0, 0, 14, 12);
+        foreground.source.buffer.buffer.reset();
+        foreground.source.solidColor = i % 2 ? half3(1.f, 0.f, 0.f) : half3(0.f, 0.f, 1.f);
+        layers.push_back(foreground);
+
+        ASSERT_NO_FATAL_FAILURE(drawBlurFrameAndReadPixels(reference, layers, true, referencePixels));
+        ASSERT_NO_FATAL_FAILURE(
+                drawBlurFrameAndReadPixels(candidate, layers, true, candidatePixels, false, true));
+        EXPECT_EQ(referencePixels, candidatePixels);
+
+        const auto& chains = getActiveBlurSwapChains();
+        ASSERT_TRUE(chains.contains(referenceKey));
+        ASSERT_TRUE(chains.contains(candidateKey));
+        const auto& chain = *chains.at(candidateKey);
+        ASSERT_NO_FATAL_FAILURE(readLatestLag(*chains.at(referenceKey), referencePixels));
+        ASSERT_NO_FATAL_FAILURE(readLatestLag(chain, candidatePixels));
+        EXPECT_EQ(referencePixels, candidatePixels);
+        if (frame.equality) {
+            uint8_t equal = 1;
+            ASSERT_NO_FATAL_FAILURE(readFinalInputProof(chain, equal));
+            EXPECT_EQ(*frame.equality, equal);
+            if (*frame.equality == 255) {
+                EXPECT_EQ(priorLag, candidatePixels);
+            } else {
+                EXPECT_NE(priorLag, candidatePixels);
+            }
+        }
+        priorLag = candidatePixels;
     }
 }
 
