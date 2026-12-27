@@ -1883,7 +1883,10 @@ void SkiaRenderEngine::drawLayersInternal(
         bool enableAntiAlias =
                 supportsFastRotatedClipRRectAA() || positionTransform.rectStaysRect();
 
-        {
+        const bool hasShadow = layer.shadow.length > 0;
+        const bool hasBoxShadows = !layer.boxShadowSettings.boxShadows.empty();
+        const bool hasBorder = layer.borderSettings.strokeWidth > 0;
+        if (hasShadow || hasBoxShadows || hasBorder) {
             SFTRACE_NAME("OutsetRendering");
             SkRRect otherCrop;
             std::array<SkVector, 4> radii =
@@ -1895,7 +1898,7 @@ void SkiaRenderEngine::drawLayersInternal(
                 canvas->clipRRect(otherCrop, enableAntiAlias);
             }
 
-            if (layer.shadow.length > 0) {
+            if (hasShadow) {
                 // This would require a new parameter/flag to SkShadowUtils::DrawShadow
                 LOG_THREAD_STATE_AND_CRASH_IF(layer.disableBlending,
                                               "Cannot disableBlending with a shadow");
@@ -1934,7 +1937,7 @@ void SkiaRenderEngine::drawLayersInternal(
                     originalBounds.isRect() && !originalClip.isEmpty() ? originalClip
                                                                        : originalBounds;
 
-            if (!layer.boxShadowSettings.boxShadows.empty()) {
+            if (hasBoxShadows) {
                 LOG_THREAD_STATE_AND_CRASH_IF(layer.disableBlending,
                                               "Cannot disableBlending with a box shadow");
 
@@ -1951,7 +1954,7 @@ void SkiaRenderEngine::drawLayersInternal(
 
             // Similar to shadows, do the rendering before the clip is applied because even when the
             // layer is occluded it should have an outline.
-            if (layer.borderSettings.strokeWidth > 0) {
+            if (hasBorder) {
                 SFTRACE_NAME("LayerBorder");
                 LOG_THREAD_STATE_AND_CRASH_IF(layer.disableBlending,
                                               "Cannot disableBlending with an outline");
