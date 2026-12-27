@@ -1,5 +1,7 @@
 # Reuse unchanged Kawase V2 lag on Android
 
+**Version note.** The opt-in instructions below describe the original experiment. On the [new Android 17 branches](../composition-results.md), exact solid-background reuse is enabled by default. Set `debug.renderengine.kawase2_reuse_unchanged=false` to disable it. Buffered backgrounds are excluded on the clean branch.
+
 This experiment builds on frameworks/native commit `84fba935d40c7eb7e26d3347151ba8e4c0825ea3`. RenderEngine reads the opt-in property `debug.renderengine.kawase2_reuse_unchanged` when constructing the filter. `KawaseBlur_ReuseUnchangedLag` marks hits in the RenderEngine trace.
 
 A hit skips the quarter-resolution input pass, the asynchronous cascade, the lag write, the corresponding GPU submission and lag-slot rotation. Composition still clears the destination, draws the lower layers, applies the blur using the latest read slot, and draws the current foreground. The current unblurred input remains available for small-radius crossfade. The path allocates no additional GPU textures.

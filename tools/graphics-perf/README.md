@@ -1,5 +1,7 @@
 # Android graphics performance experiments
 
+[Default Android 17 composition changes](composition-results.md) covers the clean review branch, combined branch, host comparisons and device checks.
+
 [Buffer-backed blur results and controls](buffer-results.md) cover held app and wallpaper inputs, the producer contract, pixel checks, host measurements and device verification.
 
 [Android 17 battery experiments and results](battery-results.md) covers background reuse, incremental blur, layer history and display refresh policy, with links to the combined candidate and device checks.
