@@ -55,12 +55,25 @@ void LayerInfo::setLastPresentTime(nsecs_t lastPresentTime, nsecs_t now, LayerUp
     *mLayerProps = props;
     switch (updateType) {
         case LayerUpdateType::AnimationTX:
+            mConsecutiveSmallDirtyBuffers = 0;
             mLastUpdatedTime = std::max(lastPresentTime, now);
             mLastAnimationTime = std::max(lastPresentTime, now);
             break;
         case LayerUpdateType::SetFrameRate:
+            mConsecutiveSmallDirtyBuffers = 0;
             break;
         case LayerUpdateType::Buffer:
+            if (props.isSmallDirtyForLowRefresh && lastPresentTime == 0) {
+                // Count buffer updates, not repeated evaluations of the same frame history.
+                if (now <= mLastUpdatedTime ||
+                    now - mLastUpdatedTime >= kMaxPeriodForFrequentLayerNs.count()) {
+                    mConsecutiveSmallDirtyBuffers = 0;
+                }
+                mConsecutiveSmallDirtyBuffers =
+                        std::min(mConsecutiveSmallDirtyBuffers + 1, HISTORY_SIZE);
+            } else if (mConsecutiveSmallDirtyBuffers != 0) {
+                mConsecutiveSmallDirtyBuffers = 0;
+            }
             mLastUpdatedTime = std::max(lastPresentTime, now);
             FrameTimeData frameTime = {.presentTime = lastPresentTime,
                                        .queueTime = mLastUpdatedTime,
@@ -76,6 +89,9 @@ void LayerInfo::setLastPresentTime(nsecs_t lastPresentTime, nsecs_t now, LayerUp
 
 void LayerInfo::setProperties(const android::scheduler::LayerProps& properties) {
     *mLayerProps = properties;
+    if (!properties.isSmallDirtyForLowRefresh) {
+        mConsecutiveSmallDirtyBuffers = 0;
+    }
 }
 
 bool LayerInfo::isFrameTimeValid(const FrameTimeData& frameTime) const {
@@ -400,11 +416,15 @@ LayerInfo::RefreshRateVotes LayerInfo::getRefreshRateVote(nsecs_t now) {
         clearHistory(now);
     }
 
-    // Return no vote if the recent frames are small dirty.
+    // Preserve the existing small-damage vote and attach a fallback preference only after
+    // a complete history of qualifying buffer updates.
     if (frequent.isSmallDirty && !mLastRefreshRate.reported.isValid()) {
         SFTRACE_FORMAT_INSTANT("NoVote (small dirty)");
         ALOGV("%s is small dirty", mName.c_str());
-        votes.push_back({LayerHistory::LayerVoteType::NoVote, Fps()});
+        votes.push_back({.type = LayerHistory::LayerVoteType::NoVote,
+                         .fps = Fps(),
+                         .preferLowerRefreshIfNoVotes =
+                                 mConsecutiveSmallDirtyBuffers == HISTORY_SIZE});
         return votes;
     }
 

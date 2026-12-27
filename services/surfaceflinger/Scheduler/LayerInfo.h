@@ -74,6 +74,8 @@ public:
         Seamlessness seamlessness = Seamlessness::Default;
         FrameRateCategory category = FrameRateCategory::Default;
         bool categorySmoothSwitchOnly = false;
+        // Lets the display lower its fallback rate when there are no other votes.
+        bool preferLowerRefreshIfNoVotes = false;
 
         // Returns true if the layer explicitly should contribute to frame rate scoring.
         bool isNoVote() const { return RefreshRateSelector::isNoVote(type); }
@@ -237,6 +239,7 @@ public:
         const auto timePoint = std::chrono::nanoseconds(now);
         mFrameTimeValidSince = std::chrono::time_point<std::chrono::steady_clock>(timePoint);
         mLastRefreshRate = {};
+        mConsecutiveSmallDirtyBuffers = 0;
         mRefreshRateHistory.clear();
         mIsFrequencyConclusive = true;
     }
@@ -367,6 +370,7 @@ private:
     // This will be accessed from only one thread when counting a layer is frequent or infrequent,
     // and to determine whether a layer is in small dirty updating.
     mutable int32_t mLastSmallDirtyCount = 0;
+    size_t mConsecutiveSmallDirtyBuffers = 0;
 
     mutable std::unordered_map<LayerHistory::LayerVoteType, std::string> mTraceTags;
 
@@ -381,6 +385,7 @@ struct LayerProps {
     LayerInfo::FrameRate setFrameRateVote;
     int32_t frameRateSelectionPriority = -1;
     bool isSmallDirty = false;
+    bool isSmallDirtyForLowRefresh = false;
     bool isFrontBuffered = false;
     RefreshRateSelector* refreshRateSelector = nullptr;
     std::vector<LayerFilter> clones;

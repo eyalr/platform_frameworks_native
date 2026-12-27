@@ -47,6 +47,7 @@ namespace android::scheduler {
 namespace hal = android::hardware::graphics::composer::hal;
 
 using Config = RefreshRateSelector::Config;
+using GlobalSignals = RefreshRateSelector::GlobalSignals;
 using LayerRequirement = RefreshRateSelector::LayerRequirement;
 using LayerVoteType = RefreshRateSelector::LayerVoteType;
 using SetPolicyResult = RefreshRateSelector::SetPolicyResult;
@@ -399,6 +400,68 @@ INSTANTIATE_TEST_SUITE_P(
             }
             return nameSuffix;
         });
+
+TEST_P(RefreshRateSelectorTest, smallDamageLowersOnlyTheVoteFreeFallback) {
+    auto selector = createSelector(kModes_30_60_72_90_120, kModeId120);
+    const LayerRequirement smallDamage = {.name = "small damage",
+                                         .layerFilter = selector.getLayerFilter(),
+                                         .preferLowerRefreshIfNoVotes = true};
+    EXPECT_EQ(120_Hz, selector.getBestFrameRateMode().fps);
+    EXPECT_EQ(60_Hz, selector.getBestFrameRateMode({smallDamage}).fps);
+    EXPECT_EQ(120_Hz, selector.getBestFrameRateMode().fps);
+
+    for (const auto& signals : {GlobalSignals{.touch = true}, GlobalSignals{.idle = true},
+                                GlobalSignals{.powerOnImminent = true}}) {
+        EXPECT_EQ(selector.getRankedFrameRates({}, signals),
+                  selector.getRankedFrameRates({smallDamage}, signals));
+    }
+
+    LayerRequirement unrelatedStack = smallDamage;
+    unrelatedStack.layerFilter.layerStack = ui::LayerStack::fromValue(42u);
+    EXPECT_EQ(selector.getRankedFrameRates({}), selector.getRankedFrameRates({unrelatedStack}));
+}
+
+TEST_P(RefreshRateSelectorTest, smallDamageRequiresSameGroupRateAtLeast60Hz) {
+    auto selector = createSelector(makeModes(kMode30, kMode120_G1), kModeId30);
+    const LayerRequirement smallDamage = {.name = "small damage",
+                                         .layerFilter = selector.getLayerFilter(),
+                                         .preferLowerRefreshIfNoVotes = true};
+    EXPECT_EQ(selector.getRankedFrameRates({}), selector.getRankedFrameRates({smallDamage}));
+}
+
+TEST_P(RefreshRateSelectorTest, smallDamagePreservesOtherVotesAndOverrides) {
+    auto selector = createSelector(kModes_30_60_72_90_120, kModeId120);
+    const LayerRequirement smallDamage = {.name = "small damage",
+                                         .ownerUid = 1234,
+                                         .layerFilter = selector.getLayerFilter(),
+                                         .preferLowerRefreshIfNoVotes = true};
+    const auto checkUnchanged = [&](LayerRequirement vote) {
+        vote.layerFilter = selector.getLayerFilter();
+        for (const auto& signals : {GlobalSignals{}, GlobalSignals{.touch = true}}) {
+            EXPECT_EQ(selector.getRankedFrameRates({vote}, signals),
+                      selector.getRankedFrameRates({vote, smallDamage}, signals));
+            EXPECT_EQ(selector.getFrameRateOverrides({vote}, 120_Hz, signals),
+                      selector.getFrameRateOverrides({vote, smallDamage}, 120_Hz, signals));
+        }
+    };
+
+    checkUnchanged({.name = "motion", .vote = LayerVoteType::Max, .weight = 1.f});
+    checkUnchanged({.name = "video",
+                    .ownerUid = 1234,
+                    .vote = LayerVoteType::ExplicitExactOrMultiple,
+                    .desiredRefreshRate = 30_Hz,
+                    .weight = 1.f});
+    checkUnchanged({.name = "no preference",
+                    .vote = LayerVoteType::ExplicitCategory,
+                    .frameRateCategory = FrameRateCategory::NoPreference,
+                    .frameRateCategorySmoothSwitchOnly = true,
+                    .weight = 1.f});
+    checkUnchanged({.name = "touch hint",
+                    .ownerUid = 1234,
+                    .vote = LayerVoteType::ExplicitCategory,
+                    .frameRateCategory = FrameRateCategory::HighHint,
+                    .weight = 1.f});
+}
 
 TEST_P(RefreshRateSelectorTest, oneMode_canSwitch) {
     auto selector = createSelector(kModes_60, kModeId60);

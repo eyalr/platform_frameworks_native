@@ -79,7 +79,7 @@ public:
     using Summary = std::vector<RefreshRateSelector::LayerRequirement>;
 
     // Rebuilds sets of active/inactive layers, and accumulates stats for active layers.
-    Summary summarize(nsecs_t now);
+    Summary summarize(nsecs_t now, bool includeSmallDamageHints = true);
 
     void clear();
 

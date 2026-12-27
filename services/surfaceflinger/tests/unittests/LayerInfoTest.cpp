@@ -274,6 +274,100 @@ TEST_F(LayerInfoTest, getRefreshRateVote_noData) {
     ASSERT_EQ(actualVotes[0].fps, vote.fps);
 }
 
+TEST_F(LayerInfoTest, smallDamageFallbackRequiresDistinctBuffersAndEndsOnFullDamage) {
+    using Vote = LayerHistory::LayerVoteType;
+    using Update = LayerHistory::LayerUpdateType;
+    LayerProps props = {.visible = true, .isSmallDirty = true, .isSmallDirtyForLowRefresh = true};
+    constexpr auto kPeriod = (120_Hz).getPeriodNsecs();
+    auto now = systemTime();
+    for (int i = 0; i < 4; ++i) {
+        now += kPeriod;
+        layerInfo.setLastPresentTime(0, now, Update::Buffer, false, props);
+    }
+    for (int i = 0; i < 100; ++i) {
+        const auto votes = layerInfo.getRefreshRateVote(now);
+        ASSERT_EQ(1u, votes.size());
+        EXPECT_FALSE(votes[0].preferLowerRefreshIfNoVotes);
+    }
+
+    for (int i = 0; i < 86; ++i) {
+        now += kPeriod;
+        layerInfo.setLastPresentTime(0, now, Update::Buffer, false, props);
+    }
+    const auto votes = layerInfo.getRefreshRateVote(now);
+    ASSERT_EQ(1u, votes.size());
+    EXPECT_EQ(Vote::NoVote, votes[0].type);
+    EXPECT_TRUE(votes[0].preferLowerRefreshIfNoVotes);
+
+    props.isSmallDirty = false;
+    props.isSmallDirtyForLowRefresh = false;
+    now += kPeriod;
+    layerInfo.setLastPresentTime(0, now, Update::Buffer, false, props);
+    const auto fullDamageVotes = layerInfo.getRefreshRateVote(now);
+    ASSERT_EQ(1u, fullDamageVotes.size());
+    EXPECT_FALSE(fullDamageVotes[0].preferLowerRefreshIfNoVotes);
+}
+
+TEST_F(LayerInfoTest, smallDamageFallbackYieldToExplicitFrontBufferedAnimationAndTimedVotes) {
+    using Vote = LayerHistory::LayerVoteType;
+    using Update = LayerHistory::LayerUpdateType;
+    LayerProps props = {.visible = true, .isSmallDirty = true, .isSmallDirtyForLowRefresh = true};
+    constexpr auto kPeriod = (120_Hz).getPeriodNsecs();
+    auto now = systemTime();
+    for (int i = 0; i < 100; ++i) {
+        now += kPeriod;
+        layerInfo.setLastPresentTime(0, now, Update::Buffer, false, props);
+        layerInfo.getRefreshRateVote(now);
+    }
+
+    ASSERT_TRUE(layerInfo.getRefreshRateVote(now)[0].preferLowerRefreshIfNoVotes);
+
+    layerInfo.setLayerVote({Vote::ExplicitExactOrMultiple, LO_FPS});
+    auto votes = layerInfo.getRefreshRateVote(now);
+    ASSERT_EQ(1u, votes.size());
+    EXPECT_EQ(Vote::ExplicitExactOrMultiple, votes[0].type);
+    EXPECT_FALSE(votes[0].preferLowerRefreshIfNoVotes);
+    layerInfo.resetLayerVote();
+
+    props.isFrontBuffered = true;
+    layerInfo.setProperties(props);
+    votes = layerInfo.getRefreshRateVote(now);
+    ASSERT_EQ(1u, votes.size());
+    EXPECT_EQ(Vote::Max, votes[0].type);
+    EXPECT_FALSE(votes[0].preferLowerRefreshIfNoVotes);
+
+    props.isFrontBuffered = false;
+    now += kPeriod;
+    layerInfo.setLastPresentTime(now, now, Update::Buffer, false, props);
+    votes = layerInfo.getRefreshRateVote(now);
+    ASSERT_EQ(1u, votes.size());
+    EXPECT_FALSE(votes[0].preferLowerRefreshIfNoVotes);
+
+    now += kPeriod;
+    layerInfo.setLastPresentTime(0, now, Update::AnimationTX, false, props);
+    votes = layerInfo.getRefreshRateVote(now);
+    ASSERT_EQ(1u, votes.size());
+    EXPECT_EQ(Vote::Max, votes[0].type);
+    EXPECT_FALSE(votes[0].preferLowerRefreshIfNoVotes);
+}
+
+TEST_F(LayerInfoTest, invisibleLayerStaysInactiveWhileSubmittingBuffers) {
+    using Update = LayerHistory::LayerUpdateType;
+    LayerProps props = {.visible = false,
+                        .bounds = FloatRect(0, 0, 16, 16),
+                        .isSmallDirty = true,
+                        .isSmallDirtyForLowRefresh = true};
+    const auto now = systemTime();
+    for (int i = 0; i < 100; ++i) {
+        const auto frameTime = now + i * (120_Hz).getPeriodNsecs();
+        layerInfo.setLastPresentTime(0, frameTime, Update::Buffer, false, props);
+        EXPECT_FALSE(layerInfo.isLayerActive(frameTime));
+    }
+    props.visible = true;
+    layerInfo.setProperties(props);
+    EXPECT_TRUE(layerInfo.isLayerActive(now));
+}
+
 TEST_F(LayerInfoTest, isFrontBuffered) {
     ASSERT_FALSE(layerInfo.isFrontBuffered());
 

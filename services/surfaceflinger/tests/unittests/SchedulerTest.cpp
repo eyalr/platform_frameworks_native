@@ -737,6 +737,45 @@ TEST_F(SchedulerTest, chooseDisplayModesHighHintTouchSignal) {
     EXPECT_EQ(choice->get(), DisplayModeChoice({120_Hz, kDisplay1Mode120}, {.touch = true}));
 }
 
+TEST_F(SchedulerTest, smallDamageFallbackTracksPhysicalDisplayPowerWithCachedRequirements) {
+    SET_FLAG_FOR_TEST(flags::follower_arbitrary_refresh_rate_selection, false);
+    SET_FLAG_FOR_TEST(flags::follower_arbitrary_refresh_rate_selection_platform, false);
+
+    auto pacesetter = std::make_shared<RefreshRateSelector>(kDisplay1Modes,
+                                                           kDisplay1Mode120->getId());
+    const LayerFilter pacesetterFilter = {.layerStack = ui::LayerStack::fromValue(1u)};
+    pacesetter->setLayerFilter(pacesetterFilter);
+    mScheduler->registerDisplay(kDisplayId1, ui::DisplayConnectionType::Internal, pacesetter);
+    mScheduler->setDisplayPowerMode(kDisplayId1, hal::PowerMode::ON);
+
+    // Start the external display in its 60 Hz mode so powering it on does not replace the
+    // current 120 Hz pacesetter and clear the cached requirements.
+    auto follower = std::make_shared<RefreshRateSelector>(kDisplay2Modes, kDisplay2Mode60->getId());
+    mScheduler->registerDisplay(kDisplayId2, ui::DisplayConnectionType::External, follower);
+    mScheduler->setDisplayPowerMode(kDisplayId2, hal::PowerMode::OFF);
+    ASSERT_EQ(DisplayIdVariant{kDisplayId1}, mScheduler->getPacesetterDisplayId());
+
+    mScheduler->setContentRequirements({{.layerFilter = pacesetterFilter,
+                                         .preferLowerRefreshIfNoVotes = true}});
+    EXPECT_EQ(kDisplay1Mode60_60, mScheduler->getPreferredDisplayMode());
+
+    // Intentionally retain the same layer summary while the follower changes power mode.
+    mScheduler->setDisplayPowerMode(kDisplayId2, hal::PowerMode::ON);
+    ASSERT_EQ(DisplayIdVariant{kDisplayId1}, mScheduler->getPacesetterDisplayId());
+    const auto twoDisplayChoices = mScheduler->chooseDisplayModes();
+    ASSERT_EQ(2u, twoDisplayChoices.size());
+    const auto pacesetterChoice = twoDisplayChoices.get(kDisplayId1);
+    const auto followerChoice = twoDisplayChoices.get(kDisplayId2);
+    ASSERT_TRUE(pacesetterChoice);
+    ASSERT_TRUE(followerChoice);
+    EXPECT_EQ(kDisplay1Mode120_120, pacesetterChoice->get().mode);
+    EXPECT_EQ(kDisplay2Mode120_120, followerChoice->get().mode);
+    EXPECT_EQ(kDisplay1Mode120_120, mScheduler->getPreferredDisplayMode());
+
+    mScheduler->setDisplayPowerMode(kDisplayId2, hal::PowerMode::OFF);
+    EXPECT_EQ(kDisplay1Mode60_60, mScheduler->getPreferredDisplayMode());
+}
+
 TEST_F(SchedulerTest, chooseDisplayModesMultipleDisplays) {
     mScheduler->registerDisplay(kDisplayId1, ui::DisplayConnectionType::Internal,
                                 std::make_shared<RefreshRateSelector>(kDisplay1Modes,

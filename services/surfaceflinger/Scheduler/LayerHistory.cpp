@@ -169,7 +169,7 @@ void LayerHistory::setLayerProperties(int32_t id, const LayerProps& properties) 
     }
 }
 
-auto LayerHistory::summarize(nsecs_t now) -> Summary {
+auto LayerHistory::summarize(nsecs_t now, bool includeSmallDamageHints) -> Summary {
     SFTRACE_CALL();
     Summary summary;
 
@@ -189,6 +189,11 @@ auto LayerHistory::summarize(nsecs_t now) -> Summary {
         const auto votes = info->getRefreshRateVote(now);
         for (LayerInfo::LayerVote vote : votes) {
             if (vote.isNoVote()) {
+                if (includeSmallDamageHints && vote.preferLowerRefreshIfNoVotes &&
+                    info->getRefreshRateSelector() && info->getCloneFilters().empty()) {
+                    summary.push_back({.layerFilter = info->getLayerFilter(),
+                                       .preferLowerRefreshIfNoVotes = true});
+                }
                 continue;
             }
 

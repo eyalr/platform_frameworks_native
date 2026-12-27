@@ -201,6 +201,8 @@ public:
         bool focused = false;
 
         LayerFilter layerFilter;
+        // A fallback hint from small damage. It does not participate in voting or scoring.
+        bool preferLowerRefreshIfNoVotes = false;
 
         bool operator==(const LayerRequirement& other) const {
             return name == other.name && vote == other.vote &&
@@ -208,7 +210,8 @@ public:
                     seamlessness == other.seamlessness && weight == other.weight &&
                     focused == other.focused && frameRateCategory == other.frameRateCategory &&
                     frameRateCategorySmoothSwitchOnly == other.frameRateCategorySmoothSwitchOnly &&
-                    layerFilter == other.layerFilter;
+                    layerFilter == other.layerFilter &&
+                    preferLowerRefreshIfNoVotes == other.preferLowerRefreshIfNoVotes;
         }
 
         bool operator!=(const LayerRequirement& other) const { return !(*this == other); }

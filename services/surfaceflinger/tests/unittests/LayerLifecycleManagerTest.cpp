@@ -952,6 +952,35 @@ TEST_F(LayerLifecycleManagerTest, colorSetsVisibilityChangeFlag) {
     mLifecycleManager.commitChanges();
 }
 
+TEST_F(LayerLifecycleManagerTest, distinguishesRepeatedBufferDamageFromOmittedDamage) {
+    auto* layer = getRequestedLayerState(mLifecycleManager, 1);
+    ASSERT_NE(nullptr, layer);
+    const Region damage(Rect(0, 0, 2, 2));
+    ResolvedComposerState update;
+    update.layerId = 1;
+    update.externalTexture =
+            std::make_shared<renderengine::mock::FakeExternalTexture>(8u, 8u, 1ull,
+                                                               HAL_PIXEL_FORMAT_RGBA_8888, 0);
+
+    for (uint64_t frameNumber = 1; frameNumber <= 3; ++frameNumber) {
+        update.state.what = layer_state_t::eBufferChanged;
+        update.state.bufferData = std::make_shared<BufferData>();
+        update.state.bufferData->frameNumber = frameNumber;
+        if (frameNumber < 3) {
+            update.state.updateSurfaceDamageRegion(damage);
+        }
+
+        layer->merge(update);
+        EXPECT_EQ(frameNumber < 3, layer->hasExplicitBufferDamage);
+        if (frameNumber > 1) {
+            // The ordinary changed-field mask drops identical damage even when it was supplied.
+            EXPECT_FALSE(bool(layer->what & layer_state_t::eSurfaceDamageRegionChanged));
+        }
+        layer->clearChanges();
+        EXPECT_FALSE(layer->hasExplicitBufferDamage);
+    }
+}
+
 TEST_F(LayerLifecycleManagerTest, layerOpacityChangesSetsVisibilityChangeFlag) {
     // add a default buffer and make the layer opaque
     setFlags(1, layer_state_t::eLayerOpaque, layer_state_t::eLayerOpaque);
