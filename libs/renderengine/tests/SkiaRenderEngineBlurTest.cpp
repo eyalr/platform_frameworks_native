@@ -200,7 +200,8 @@ protected:
     void drawBlurFrameAndReadPixels(const DisplaySettings& display,
                                     const std::vector<LayerSettings>& layers, bool clip,
                                     std::vector<uint8_t>& pixels, bool shareFinalLag = false,
-                                    bool reuseUnchanged = false, bool incremental = false) {
+                                    bool reuseUnchanged = false, bool incremental = false,
+                                    bool reuseBuffers = false) {
         // The render fence can signal before asynchronous propagation has completed recording.
         // Drain the threaded work queue before changing the per-filter test switch.
         mRE->getRenderEngineTid();
@@ -209,6 +210,7 @@ protected:
         filter->mEnableFinalLagSharing = shareFinalLag;
         mSkiaRE->mEnableUnchangedBlurReuse = reuseUnchanged;
         mSkiaRE->mEnableIncrementalBlur = incremental;
+        mSkiaRE->mEnableBufferBlurReuse = reuseBuffers;
 
         auto result = mRE->drawLayers(display, layers, mBuffer, base::unique_fd()).get();
         ASSERT_TRUE(result.ok());
@@ -806,6 +808,163 @@ TEST_P(SkiaRenderEngineBlurTest, IncrementalFinalLagMatchesSharingForTwoFramesOf
         }
         priorIndex = candidateChain.mIdx;
         ASSERT_NO_FATAL_FAILURE(readLatestLag(refChain, referencePixels));
+        ASSERT_NO_FATAL_FAILURE(readLatestLag(candidateChain, candidatePixels));
+        EXPECT_EQ(referencePixels, candidatePixels);
+    }
+}
+
+TEST_P(SkiaRenderEngineBlurTest, BufferSourceReuseMatchesPreviousBlurAcrossDamage) {
+    if (GetParam()->skiaBackend() != RenderEngine::SkiaBackend::Graphite) {
+        GTEST_SKIP() << "Buffer-backed lag reuse requires Graphite";
+    }
+    ASSERT_EQ(activeBackend(), RenderEngine::SkiaBackend::Graphite);
+
+    constexpr int kWidth = 768;
+    constexpr int kHeight = 1536;
+    constexpr int kInputSize = 16;
+    constexpr uint64_t kOutputUsage = GRALLOC_USAGE_SW_READ_OFTEN | GRALLOC_USAGE_HW_RENDER |
+            GRALLOC_USAGE_HW_TEXTURE;
+    mBuffer = std::make_shared<impl::ExternalTexture>(
+            sp<GraphicBuffer>::make(kWidth, kHeight, HAL_PIXEL_FORMAT_RGBA_8888, 1u, kOutputUsage,
+                                    "buffer-blur-output"),
+            *mRE, impl::ExternalTexture::Usage::READABLE | impl::ExternalTexture::Usage::WRITEABLE);
+    const auto input = sp<GraphicBuffer>::make(kInputSize, kInputSize, HAL_PIXEL_FORMAT_RGBA_8888, 1u,
+                                               GRALLOC_USAGE_SW_WRITE_OFTEN |
+                                                       GRALLOC_USAGE_HW_TEXTURE,
+                                               "buffer-blur-source");
+    ASSERT_EQ(NO_ERROR, input->initCheck());
+    const auto paintInput = [&](const sp<GraphicBuffer>& source, bool repaint) {
+        void* mapped = nullptr;
+        ASSERT_EQ(NO_ERROR, source->lock(GRALLOC_USAGE_SW_WRITE_OFTEN, &mapped));
+        auto* pixels = static_cast<uint8_t*>(mapped);
+        for (int y = 0; y < kInputSize; ++y) {
+            for (int x = 0; x < kInputSize; ++x) {
+                auto* texel = pixels + (y * source->getStride() + x) * 4;
+                texel[0] = repaint ? 255 - x * 16 : x * 16;
+                texel[1] = y * 16;
+                texel[2] = (x ^ y) * 16;
+                texel[3] = 255;
+            }
+        }
+        ASSERT_EQ(NO_ERROR, source->unlock());
+    };
+    ASSERT_NO_FATAL_FAILURE(paintInput(input, false));
+
+    DisplaySettings reference;
+    reference.namePlusId = "buffer_blur_previous";
+    reference.physicalDisplay = Rect(0, 0, kWidth, kHeight);
+    reference.clip = reference.physicalDisplay;
+    reference.outputDataspace = ui::Dataspace::SRGB;
+    DisplaySettings candidate = reference;
+    candidate.namePlusId = "buffer_blur_candidate";
+    const BlurSwapChainKey referenceKey(reference.namePlusId, std::nullopt, -1);
+    const BlurSwapChainKey candidateKey(candidate.namePlusId, std::nullopt, -1);
+
+    LayerSettings background{};
+    background.geometry.boundaries = FloatRect(0, 0, kWidth, kHeight);
+    background.source.buffer.buffer = std::make_shared<impl::ExternalTexture>(
+            input, *mRE, impl::ExternalTexture::Usage::READABLE);
+    background.source.buffer.blurContentId = 1;
+    background.source.buffer.isOpaque = true;
+    background.sourceDataspace = ui::Dataspace::SRGB;
+    background.alpha = 1.f;
+
+    const auto appInput =
+            sp<GraphicBuffer>::make(kInputSize, kInputSize, HAL_PIXEL_FORMAT_RGBA_8888, 1u,
+                                    GRALLOC_USAGE_SW_WRITE_OFTEN | GRALLOC_USAGE_HW_TEXTURE,
+                                    "buffer-blur-app-source");
+    ASSERT_EQ(NO_ERROR, appInput->initCheck());
+    ASSERT_NO_FATAL_FAILURE(paintInput(appInput, true));
+    LayerSettings app = background;
+    app.geometry.boundaries = FloatRect(200, 200, 430, 550);
+    app.source.buffer.buffer = std::make_shared<impl::ExternalTexture>(
+            appInput, *mRE, impl::ExternalTexture::Usage::READABLE);
+    app.source.buffer.blurContentId = 3;
+
+    LayerSettings solid{};
+    solid.geometry.boundaries = FloatRect(370, 745, 392, 768);
+    solid.alpha = 1.f;
+    solid.source.solidColor = half3(0.f, 0.f, 1.f);
+
+    LayerSettings blur{};
+    blur.geometry.boundaries = FloatRect(30.25f, 80.5f, 752.5f, 1516.25f);
+    blur.uniqueLayerId = 42;
+    blur.backgroundBlurRadius = 18;
+    blur.skipContentDraw = true;
+
+    LayerSettings foreground{};
+    foreground.geometry.boundaries = FloatRect(0, 0, 13, 13);
+    foreground.alpha = 1.f;
+    std::vector<uint8_t> referencePixels, candidatePixels;
+    uint8_t priorSlot = 0;
+    for (size_t frame = 0; frame < 27; ++frame) {
+        SCOPED_TRACE(frame);
+        switch (frame) {
+            case 2:
+                solid.source.solidColor = half3(0.f, 1.f, 0.f);
+                break;
+            case 4:
+                solid.source.solidColor = half3(1.f, 1.f, 0.f);
+                break;
+            case 6:
+                ASSERT_NO_FATAL_FAILURE(paintInput(input, true));
+                // Same allocation and fence, with new pixels and a new latch token.
+                ++background.source.buffer.blurContentId;
+                break;
+            case 8:
+                background.source.buffer.useTextureFiltering = true;
+                break;
+            case 10:
+                background.source.buffer.textureTransform =
+                        mat4::translate(vec4(0.15f, 0.f, 0.f, 1.f));
+                break;
+            case 12:
+                background.alpha = 0.8f;
+                break;
+            case 14:
+                background.source.buffer.blurContentId = 0;
+                break;
+            case 16:
+                background.source.buffer.blurContentId = 2;
+                break;
+            case 18:
+                background.source.buffer.maxLuminanceNits = 100.f;
+                break;
+            case 20:
+                background.source.buffer.maxLuminanceNits = 0.f;
+                break;
+            case 25:
+                ASSERT_NO_FATAL_FAILURE(paintInput(appInput, false));
+                ++app.source.buffer.blurContentId;
+                break;
+            default:
+                break;
+        }
+        foreground.source.solidColor = frame % 2 ? half3(1.f, 1.f, 1.f) : half3(0.f, 0.f, 0.f);
+        const std::vector layers = frame < 23 ? std::vector{background, solid, blur, foreground}
+                                              : std::vector{background, app, solid, blur, foreground};
+        ASSERT_NO_FATAL_FAILURE(drawBlurFrameAndReadPixels(reference, layers, true, referencePixels,
+                                                           true, true, true));
+        ASSERT_NO_FATAL_FAILURE(drawBlurFrameAndReadPixels(candidate, layers, true, candidatePixels,
+                                                           true, true, true, true));
+        EXPECT_EQ(referencePixels, candidatePixels);
+
+        const auto& chains = getActiveBlurSwapChains();
+        ASSERT_TRUE(chains.contains(referenceKey));
+        ASSERT_TRUE(chains.contains(candidateKey));
+        const auto& referenceChain = *chains.at(referenceKey);
+        const auto& candidateChain = *chains.at(candidateKey);
+        const bool expectHit = frame == 3 || frame == 5 || frame == 7 || frame == 9 ||
+                frame == 11 || frame == 13 || frame == 17 || frame == 21 ||
+                frame == 22 || frame == 24 || frame == 26;
+        if (frame != 0) {
+            EXPECT_EQ(expectHit, priorSlot == candidateChain.mIdx);
+        }
+        if (!expectHit) {
+            EXPECT_EQ(frame == 4, !candidateChain.mFinalLagDamage.isEmpty());
+        }
+        priorSlot = candidateChain.mIdx;
+        ASSERT_NO_FATAL_FAILURE(readLatestLag(referenceChain, referencePixels));
         ASSERT_NO_FATAL_FAILURE(readLatestLag(candidateChain, candidatePixels));
         EXPECT_EQ(referencePixels, candidatePixels);
     }

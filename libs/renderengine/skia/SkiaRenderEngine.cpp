@@ -53,6 +53,7 @@
 #include <SkTileMode.h>
 #include <android-base/properties.h>
 #include <android-base/stringprintf.h>
+#include <android/hardware_buffer.h>
 #include <android/ipcrenderbuffer/RenderBufferOps.h>
 #include <com_android_graphics_libgui_flags.h>
 #include <common/FlagManager.h>
@@ -89,6 +90,7 @@
 #include "Cache.h"
 #include "ShaderCache.h"
 #include "compat/SkiaGpuContext.h"
+#include "filters/BlurBufferSource.h"
 #include "filters/BlurFilter.h"
 #include "filters/GainmapFactory.h"
 #include "filters/GaussianBlurFilter.h"
@@ -121,7 +123,7 @@ namespace skia {
 // Inputs to the next warm lag write. This stores values and color-space metadata
 // only, with no references to client textures, fences, or runtime effects.
 struct UnchangedBlurSource {
-    struct SolidLayer {
+    struct SourceLayer {
         std::array<uint32_t, 4> bounds;
         std::array<uint32_t, 9> transform;
         std::array<uint32_t, 4> color;
@@ -131,29 +133,38 @@ struct UnchangedBlurSource {
         bool disableBlending;
         bool skipContentDraw;
 
-        bool operator==(const SolidLayer&) const = default;
+        bool operator==(const SourceLayer&) const = default;
     };
 
-    static constexpr size_t kMaxSolidLayers = 4;
-    std::array<SolidLayer, kMaxSolidLayers> layers{};
+    static constexpr size_t kMaxLayers = 4;
+    std::array<SourceLayer, kMaxLayers> layers{};
+    ftl::SmallVector<BlurBufferSource, 1> buffers{};
     size_t layerCount = 0;
-    SkImageInfo sourceInfo;
-    SkSurfaceProps sourceProps;
-    Rect physicalDisplay;
-    Rect displayClip;
-    std::array<uint32_t, 16> displayColorTransform;
-    bool deviceHandlesColorTransform;
-    uint32_t orientation;
-    ui::Dataspace outputDataspace;
-    uint32_t maxLayerWhitePoint;
-    uint32_t displayDimmingRatio;
-    uint32_t targetLuminance;
-    aidl::android::hardware::graphics::composer3::DimmingStage dimmingStage;
-    std::array<uint32_t, 4> blurRect;
-    uint32_t radius;
-    bool offscreen;
+    struct Configuration {
+        SkImageInfo sourceInfo;
+        SkSurfaceProps sourceProps;
+        Rect physicalDisplay;
+        Rect displayClip;
+        std::array<uint32_t, 16> displayColorTransform;
+        bool deviceHandlesColorTransform;
+        uint32_t orientation;
+        ui::Dataspace outputDataspace;
+        uint32_t maxLayerWhitePoint;
+        uint32_t displayDimmingRatio;
+        uint32_t targetLuminance;
+        aidl::android::hardware::graphics::composer3::DimmingStage dimmingStage;
+        std::array<uint32_t, 4> blurRect;
+        uint32_t radius;
+        bool offscreen;
 
-    bool operator==(const UnchangedBlurSource&) const = default;
+        bool operator==(const Configuration&) const = default;
+    } configuration;
+
+    bool operator==(const UnchangedBlurSource& other) const {
+        return layerCount == other.layerCount && configuration == other.configuration &&
+                buffers == other.buffers &&
+                std::equal(layers.begin(), layers.begin() + layerCount, other.layers.begin());
+    }
 };
 
 namespace {
@@ -417,6 +428,9 @@ SkiaRenderEngine::SkiaRenderEngine(Threaded threaded, PixelFormat pixelFormat,
                     base::GetBoolProperty("debug.renderengine.kawase2_reuse_unchanged", false);
             mEnableIncrementalBlur =
                     base::GetBoolProperty("debug.renderengine.kawase2_incremental_blur", false);
+            mEnableBufferBlurReuse =
+                    (mEnableUnchangedBlurReuse || mEnableIncrementalBlur) &&
+                    base::GetBoolProperty("debug.renderengine.kawase2_buffer_reuse", false);
             mBlurFilter = std::make_unique<KawaseBlurDualFilterV2>(mRuntimeEffectManager, mCapture,
                                                                    mTextureCleanupMgr);
             break;
@@ -597,13 +611,75 @@ static std::array<uint32_t, 4> rectBits(const SkRect& rect) {
             floatBits(rect.bottom())};
 }
 
+static std::optional<BlurBufferSource> makeBlurBufferSource(const LayerSettings& layer,
+                                                           ui::Dataspace outputDataspace,
+                                                           uint64_t outputBufferId,
+                                                           uint32_t layerIndex) {
+    const auto& item = layer.source.buffer;
+    if (item.blurContentId == 0 || item.maxLuminanceNits != 0.f ||
+        layer.stretchEffect.hasEffect() || layer.edgeExtensionEffect.hasEffect()) {
+        return std::nullopt;
+    }
+    constexpr uint64_t kUnsupportedUsage =
+            static_cast<uint64_t>(GRALLOC_USAGE_PROTECTED) | AHARDWAREBUFFER_USAGE_FRONT_BUFFER;
+    const auto& texture = *item.buffer;
+    const uint64_t usage = texture.getUsage();
+    const uint64_t bufferId = texture.getId();
+    if ((usage & kUnsupportedUsage) || !(usage & GRALLOC_USAGE_HW_TEXTURE) ||
+        bufferId == outputBufferId) {
+        return std::nullopt;
+    }
+    const auto format = static_cast<ui::PixelFormat>(texture.getPixelFormat());
+    switch (format) {
+        case ui::PixelFormat::RGBA_8888:
+        case ui::PixelFormat::RGBX_8888:
+        case ui::PixelFormat::BGRA_8888:
+        case ui::PixelFormat::RGB_565:
+            break;
+        default:
+            return std::nullopt;
+    }
+    if (getHdrRenderType(layer.sourceDataspace, format, 1.f, {}) != HdrRenderType::SDR ||
+        getHdrRenderType(outputDataspace, std::nullopt, 1.f, {}) != HdrRenderType::SDR) {
+        return std::nullopt;
+    }
+
+    const SkMatrix transform = getSkM44(item.textureTransform).asM33();
+    if (!transform.isFinite()) {
+        return std::nullopt;
+    }
+    BlurBufferSource source{
+            .contentId = item.blurContentId,
+            .bufferId = bufferId,
+            .textureTransform = {},
+            .layerIndex = layerIndex,
+            .width = texture.getWidth(),
+            .height = texture.getHeight(),
+            .format = static_cast<int32_t>(format),
+            .alpha = floatBits(layer.alpha),
+            .useTextureFiltering = item.useTextureFiltering,
+            .usePremultipliedAlpha = item.usePremultipliedAlpha,
+            .isOpaque = item.isOpaque,
+            .isOpaqueWithClientRoundedCorners = layer.isOpaqueWithClientRoundedCorners,
+    };
+    for (size_t i = 0; i < source.textureTransform.size(); ++i) {
+        source.textureTransform[i] = floatBits(transform[i]);
+    }
+    return source;
+}
+
 static std::optional<UnchangedBlurSource> makeUnchangedBlurSource(
         const std::vector<LayerSettings>& layers, const LayerSettings& blurLayer,
         const DisplaySettings& display, float maxLayerWhitePoint, float displayDimmingRatio,
         const SkImageInfo& inputInfo, const SkSurfaceProps& inputProps, const SkRect& blurRect,
-        bool offscreen, const SkMatrix* deviceFromDisplay) {
+        bool offscreen, const SkMatrix* deviceFromDisplay,
+        std::optional<uint64_t> bufferReuseOutputId) {
     using DimmingStage = aidl::android::hardware::graphics::composer3::DimmingStage;
-    if (blurLayer.blurThrottlingTargetFps > 0 || !blurLayer.blurRegions.empty() ||
+    // The bottom layer is often a buffered app or wallpaper. Skip source
+    // preparation for this common miss when it cannot be reused.
+    if ((!layers.empty() && &layers.front() != &blurLayer && layers.front().source.buffer.buffer &&
+         (!bufferReuseOutputId || layers.front().source.buffer.blurContentId == 0)) ||
+        blurLayer.blurThrottlingTargetFps > 0 || !blurLayer.blurRegions.empty() ||
         !blurRect.isFinite() || display.physicalDisplay.isEmpty() || display.clip.isEmpty() ||
         !std::isfinite(maxLayerWhitePoint) || !std::isfinite(displayDimmingRatio) ||
         !std::isfinite(display.targetLuminanceNits)) {
@@ -611,21 +687,23 @@ static std::optional<UnchangedBlurSource> makeUnchangedBlurSource(
     }
 
     UnchangedBlurSource source{
-            .sourceInfo = inputInfo,
-            .sourceProps = inputProps,
-            .physicalDisplay = display.physicalDisplay,
-            .displayClip = display.clip,
-            .displayColorTransform = {},
-            .deviceHandlesColorTransform = display.deviceHandlesColorTransform,
-            .orientation = display.orientation,
-            .outputDataspace = display.outputDataspace,
-            .maxLayerWhitePoint = floatBits(maxLayerWhitePoint),
-            .displayDimmingRatio = floatBits(displayDimmingRatio),
-            .targetLuminance = floatBits(display.targetLuminanceNits),
-            .dimmingStage = display.dimmingStage,
-            .blurRect = rectBits(blurRect),
-            .radius = static_cast<uint32_t>(blurLayer.backgroundBlurRadius),
-            .offscreen = offscreen,
+            .configuration = {
+                    .sourceInfo = inputInfo,
+                    .sourceProps = inputProps,
+                    .physicalDisplay = display.physicalDisplay,
+                    .displayClip = display.clip,
+                    .displayColorTransform = {},
+                    .deviceHandlesColorTransform = display.deviceHandlesColorTransform,
+                    .orientation = display.orientation,
+                    .outputDataspace = display.outputDataspace,
+                    .maxLayerWhitePoint = floatBits(maxLayerWhitePoint),
+                    .displayDimmingRatio = floatBits(displayDimmingRatio),
+                    .targetLuminance = floatBits(display.targetLuminanceNits),
+                    .dimmingStage = display.dimmingStage,
+                    .blurRect = rectBits(blurRect),
+                    .radius = static_cast<uint32_t>(blurLayer.backgroundBlurRadius),
+                    .offscreen = offscreen,
+            },
     };
     for (size_t col = 0; col < 4; ++col) {
         for (size_t row = 0; row < 4; ++row) {
@@ -633,7 +711,7 @@ static std::optional<UnchangedBlurSource> makeUnchangedBlurSource(
             if (!std::isfinite(value)) {
                 return std::nullopt;
             }
-            source.displayColorTransform[col * 4 + row] = floatBits(value);
+            source.configuration.displayColorTransform[col * 4 + row] = floatBits(value);
         }
     }
     bool belowBlur = true;
@@ -653,8 +731,9 @@ static std::optional<UnchangedBlurSource> makeUnchangedBlurSource(
         if (!belowBlur) {
             continue;
         }
-        if (source.layerCount == UnchangedBlurSource::kMaxSolidLayers ||
-            layer.source.buffer.buffer || layer.renderCommandBufferFrameId ||
+        const bool isBuffer = layer.source.buffer.buffer != nullptr;
+        if (source.layerCount == UnchangedBlurSource::kMaxLayers ||
+            (isBuffer && !bufferReuseOutputId) || layer.renderCommandBufferFrameId ||
             layer.renderCommandBufferConsumer || layer.ooprCache || layer.postProcessEffect ||
             layer.luts || layer.shadow.length != 0.f || layer.borderSettings.strokeWidth != 0.f ||
             !layer.boxShadowSettings.boxShadows.empty() ||
@@ -678,15 +757,36 @@ static std::optional<UnchangedBlurSource> makeUnchangedBlurSource(
         }
         const SkMatrix transform = getSkM44(layer.geometry.positionTransform).asM33();
         const SkRect bounds = getSkRect(layer.geometry.boundaries);
-        const std::array<float, 4> color{layer.source.solidColor.r, layer.source.solidColor.g,
-                                         layer.source.solidColor.b, layer.alpha};
         if (!transform.isFinite() || !bounds.isFinite() ||
-            !std::all_of(color.begin(), color.end(), [](float value) { return std::isfinite(value); })) {
+            !std::isfinite(static_cast<float>(layer.alpha))) {
             return std::nullopt;
         }
-        auto& solid = source.layers[source.layerCount++];
-        solid.bounds = rectBits(bounds);
-        if (deviceFromDisplay) {
+        const size_t index = source.layerCount++;
+        auto& entry = source.layers[index];
+        if (isBuffer) {
+            // Bound the proof to the ordinary SDR path, excluding dithering.
+            if (bounds.isEmpty() || dimmingRatio <= 0.9f ||
+                !std::isfinite(layer.whitePointNits)) {
+                return std::nullopt;
+            }
+            auto buffer = makeBlurBufferSource(layer, display.outputDataspace, *bufferReuseOutputId,
+                                               static_cast<uint32_t>(index));
+            if (!buffer) {
+                return std::nullopt;
+            }
+            source.buffers.push_back(*buffer);
+        } else {
+            const std::array<float, 3> color{layer.source.solidColor.r, layer.source.solidColor.g,
+                                             layer.source.solidColor.b};
+            if (!std::all_of(color.begin(), color.end(),
+                             [](float value) { return std::isfinite(value); })) {
+                return std::nullopt;
+            }
+            std::transform(color.begin(), color.end(), entry.color.begin(), floatBits);
+            entry.color[3] = floatBits(layer.alpha);
+        }
+        entry.bounds = rectBits(bounds);
+        if (deviceFromDisplay && !isBuffer) {
             const auto mapped = SkMatrix::Concat(*deviceFromDisplay, transform);
             if (mapped.isFinite() && mapped.rectStaysRect()) {
                 auto deviceRect = mapped.mapRect(bounds);
@@ -695,21 +795,20 @@ static std::optional<UnchangedBlurSource> makeUnchangedBlurSource(
                     // restricting the result to valid source-image texels.
                     deviceRect.outset(2.f, 2.f);
                     if (deviceRect.intersect(SkRect::Make(inputInfo.bounds()))) {
-                        solid.deviceBounds = deviceRect.roundOut();
+                        entry.deviceBounds = deviceRect.roundOut();
                     } else {
-                        solid.deviceBounds = SkIRect::MakeEmpty();
+                        entry.deviceBounds = SkIRect::MakeEmpty();
                     }
                 }
             }
         }
-        for (size_t i = 0; i < solid.transform.size(); ++i) {
-            solid.transform[i] = floatBits(transform[i]);
+        for (size_t i = 0; i < entry.transform.size(); ++i) {
+            entry.transform[i] = floatBits(transform[i]);
         }
-        std::transform(color.begin(), color.end(), solid.color.begin(), floatBits);
-        solid.dataspace = layer.sourceDataspace;
-        solid.whitePoint = floatBits(layer.whitePointNits);
-        solid.disableBlending = layer.disableBlending;
-        solid.skipContentDraw = layer.skipContentDraw;
+        entry.dataspace = layer.sourceDataspace;
+        entry.whitePoint = floatBits(layer.whitePointNits);
+        entry.disableBlending = layer.disableBlending;
+        entry.skipContentDraw = layer.skipContentDraw;
     }
     return source;
 }
@@ -718,12 +817,8 @@ static std::optional<UnchangedBlurSource> makeUnchangedBlurSource(
 // physical lag slot. The other lag slot can contain a different frame.
 static SkIRect findSolidColorDamage(const UnchangedBlurSource& prev,
                                     const UnchangedBlurSource& current) {
-    if (prev.layerCount != current.layerCount) {
-        return SkIRect::MakeEmpty();
-    }
-    auto reference = current;
-    reference.layers = prev.layers;
-    if (reference != prev) {
+    if (prev.layerCount != current.layerCount || prev.configuration != current.configuration ||
+        prev.buffers != current.buffers) {
         return SkIRect::MakeEmpty();
     }
 
@@ -1599,6 +1694,10 @@ void SkiaRenderEngine::drawLayersInternal(
             !mCapture.isCaptureRunning() && !mRenderDocCaptureNextFrame &&
             context->getBackend_onlyUseForCriticalWorkarounds() ==
                     RenderEngine::SkiaBackend::Graphite;
+    // DrawImage already reads this metadata before drawing each input. A
+    // buffer with dynamic tone mapping metadata makes its prior pixels unsafe
+    // to reuse, even when the latched content otherwise matches.
+    bool sawBufferToneMapMetadata = false;
     const SkMatrix deviceFromDisplay = mEnableIncrementalBlur && canCheckBlurSource
             ? canvas->getTotalMatrix()
             : SkMatrix::I();
@@ -1798,7 +1897,10 @@ void SkiaRenderEngine::drawLayersInternal(
                                 layers, layer, display, maxLayerWhitePoint, displayDimmingRatio,
                                 blurInput->imageInfo(), activeSurface->props(), blurRect,
                                 blurCompositionLayer == &layer,
-                                mEnableIncrementalBlur ? &deviceFromDisplay : nullptr);
+                                mEnableIncrementalBlur ? &deviceFromDisplay : nullptr,
+                                mEnableBufferBlurReuse && !sawBufferToneMapMetadata
+                                        ? std::make_optional(buffer->getId())
+                                        : std::nullopt);
                         if (unchangedBlurSource) {
                             unchangedBlurChain = swapChainSp;
                             if (mEnableUnchangedBlurReuse &&
@@ -1807,6 +1909,9 @@ void SkiaRenderEngine::drawLayersInternal(
                                 if (auto image = mBlurFilter->readPipelinedBlur(context, display,
                                                                                *swapChainPtr)) {
                                     SFTRACE_NAME("KawaseBlur_ReuseUnchangedLag");
+                                    if (!unchangedBlurSource->buffers.empty()) {
+                                        SFTRACE_NAME("KawaseBlur_ReuseBufferLag");
+                                    }
                                     reusedUnchangedBlur = true;
                                     return image;
                                 }
@@ -2087,6 +2192,7 @@ void SkiaRenderEngine::drawLayersInternal(
             std::optional<std::vector<uint8_t>> smpte2094_50;
             if (layer.source.buffer.buffer->getBuffer()->getSmpte2094_50(&smpte2094_50) == OK &&
                 smpte2094_50) {
+                sawBufferToneMapMetadata = mEnableBufferBlurReuse;
                 auto smpte2094_50Data =
                         SkData::MakeWithoutCopy(smpte2094_50->data(), smpte2094_50->size());
                 skhdr::AdaptiveGlobalToneMap parsedAgtm;

@@ -82,6 +82,11 @@ struct Buffer {
     bool isOpaque = false;
 
     float maxLuminanceNits = 0.0;
+
+    // Trusted compositor token for an immutable latched submission. Zero
+    // disables buffer-backed blur reuse. Refresh on every assignment, even
+    // when the allocation, producer frame number, and acquire fence repeat.
+    uint64_t blurContentId = 0;
 };
 
 // Metadata describing the layer geometry.
@@ -212,7 +217,8 @@ static inline bool operator==(const Buffer& lhs, const Buffer& rhs) {
             lhs.useTextureFiltering == rhs.useTextureFiltering &&
             lhs.textureTransform == rhs.textureTransform &&
             lhs.usePremultipliedAlpha == rhs.usePremultipliedAlpha &&
-            lhs.isOpaque == rhs.isOpaque && lhs.maxLuminanceNits == rhs.maxLuminanceNits;
+            lhs.isOpaque == rhs.isOpaque && lhs.maxLuminanceNits == rhs.maxLuminanceNits &&
+            lhs.blurContentId == rhs.blurContentId;
 }
 
 static inline bool operator==(const Geometry& lhs, const Geometry& rhs) {
